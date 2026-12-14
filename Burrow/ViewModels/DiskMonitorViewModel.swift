@@ -427,7 +427,7 @@ final class DiskMonitorViewModel: ObservableObject {
     private func replaceLastAlert(with posted: SlackClient.PostedMessage, token: String) {
         var pending = pendingAlertDeletes
         if let previous = lastAlert, previous != posted, !pending.contains(previous) { pending.append(previous) }
-        pendingAlertDeletes = Array(pending.suffix(Self.maxPendingDeletes))
+        pendingAlertDeletes = Self.capped(pending, keeping: deletingAlerts, max: Self.maxPendingDeletes)
         lastAlert = posted
         let targets = pendingAlertDeletes.filter { !deletingAlerts.contains($0) }
         guard !targets.isEmpty else { return }
@@ -450,6 +450,18 @@ final class DiskMonitorViewModel: ObservableObject {
         }
     }
 
+    /// Drops the oldest entries over `max`, but never one being deleted: its
+    /// delete may still fail transiently and must stay to be retried.
+    nonisolated static func capped(_ list: [SlackClient.PostedMessage], keeping inFlight: Set<SlackClient.PostedMessage>,
+                                   max: Int) -> [SlackClient.PostedMessage] {
+        var overflow = list.count - max
+        return list.filter { item in
+            guard overflow > 0, !inFlight.contains(item) else { return true }
+            overflow -= 1
+            return false
+        }
+    }
+
     /// A delete that failed this way may work later.
     nonisolated static func isTransient(_ error: Error) -> Bool {
         switch error {
@@ -457,10 +469,10 @@ final class DiskMonitorViewModel: ObservableObject {
             return ["ratelimited", "internal_error", "fatal_error", "request_timeout", "service_unavailable"].contains(code)
         case SlackClient.SlackError.http(let status):
             return status == 429 || status >= 500
-        case is URLError:
+        case is URLError, is DecodingError:   // DecodingError: a non-JSON reply, e.g. from a proxy
             return true
         default:
-            return false   // e.g. a non-JSON reply from a proxy, or cancellation
+            return false   // e.g. cancellation
         }
     }
 

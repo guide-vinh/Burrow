@@ -657,6 +657,8 @@ final class DiskMonitorTests: XCTestCase {
         var deleteError: Error?
         var deleteDelay: UInt64 = 0
         var deleteAttempts = 0
+        /// Offsets post timestamps, so two spies never hand out the same `ts`.
+        var tsBase = 0
         var postStarted = false
         var scanDelay: UInt64 = 0
         var partialScan = false
@@ -714,7 +716,7 @@ final class DiskMonitorTests: XCTestCase {
             if spy.postDelay > 0 { try await Task.sleep(nanoseconds: spy.postDelay) }
             if spy.postFails { throw SlackClient.SlackError.api("internal_error") }
             spy.posts.append((msg, token, channel))
-            return .init(channel: channel, ts: "\(spy.posts.count).000100")
+            return .init(channel: channel, ts: "\(spy.tsBase + spy.posts.count).000100")
         }
         deps.deleteMessage = { posted, _ in
             spy.deleteAttempts += 1
@@ -867,27 +869,60 @@ final class DiskMonitorTests: XCTestCase {
         XCTAssertFalse(DiskMonitorViewModel.isTransient(SlackClient.SlackError.http(404)))
         XCTAssertFalse(DiskMonitorViewModel.isTransient(SlackClient.SlackError.api("cant_delete_message")))
         XCTAssertFalse(DiskMonitorViewModel.isTransient(SlackClient.SlackError.api("channel_not_found")))
-        XCTAssertFalse(DiskMonitorViewModel.isTransient(DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "not JSON"))))
+        XCTAssertTrue(DiskMonitorViewModel.isTransient(DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "not JSON"))))
         XCTAssertFalse(DiskMonitorViewModel.isTransient(CancellationError()))
+    }
+
+    func testCapKeepsDeletesInFlight() {
+        let items = (1...5).map { SlackClient.PostedMessage(channel: "C1", ts: "\($0)") }
+        let capped = DiskMonitorViewModel.capped(items, keeping: [items[0]], max: 3)
+        XCTAssertEqual(capped.map(\.ts), ["1", "4", "5"])
+        XCTAssertEqual(DiskMonitorViewModel.capped(items, keeping: [], max: 3).map(\.ts), ["3", "4", "5"])
+        XCTAssertEqual(DiskMonitorViewModel.capped(items, keeping: [], max: 10), items)
+    }
+
+    @MainActor
+    func testOverlappingAlertsDeleteEachMessageOnce() async throws {
+        let spy = Spy()
+        spy.free["/"] = 5 * gb
+        spy.deleteDelay = 300_000_000
+        let (vm, cleanup) = try makeVM(spy) { _ in }
+        defer { cleanup() }
+
+        await vm.check()
+        await vm.check()   // starts deleting 1
+        await vm.check()   // 1 still in flight: only 2 is started
+        await waitUntil { spy.deleted.count == 2 }
+        await settle()
+        XCTAssertEqual(spy.deleteAttempts, 2)
+        XCTAssertEqual(Set(spy.deleted.map(\.ts)), ["1.000100", "2.000100"])
+        XCTAssertTrue(vm.pendingAlertDeletes.isEmpty)
     }
 
     @MainActor
     func testOldAlertIsSavedBeforeItsDeleteFinishes() async throws {
         let spy = Spy()
         spy.free["/"] = 5 * gb
-        spy.deleteDelay = 300_000_000
+        spy.deleteDelay = 1_000_000_000   // still deleting when the app "quits"
         let suite = "burrow-diskmonitor-\(UUID().uuidString)"
         let (vm, _) = try makeVM(spy, suite: suite) { _ in }
         await vm.check()
         await vm.check()
         await waitUntil { spy.deleteAttempts == 1 }
 
-        // Quit mid-delete: the next launch still knows what to delete.
-        let (relaunched, cleanup) = try makeVM(spy, suite: suite) { _ in }
+        // The next launch still knows what to delete, and does it with its next alert.
+        let next = Spy()
+        next.free["/"] = 5 * gb
+        next.tsBase = 100
+        let (relaunched, cleanup) = try makeVM(next, suite: suite) { _ in }
         defer { cleanup() }
         XCTAssertEqual(relaunched.pendingAlertDeletes.map(\.ts), ["1.000100"])
-        await waitUntil { vm.pendingAlertDeletes.isEmpty }
-        XCTAssertEqual(spy.deleted.map(\.ts), ["1.000100"])
+        await relaunched.check()
+        await waitUntil { next.deleted.count == 2 }
+        XCTAssertEqual(Set(next.deleted.map(\.ts)), ["1.000100", "2.000100"])
+        XCTAssertTrue(relaunched.pendingAlertDeletes.isEmpty)
+        XCTAssertEqual(relaunched.lastAlert?.ts, "101.000100")
+        await waitUntil { spy.deleted.count == 1 }   // let the first instance finish before cleanup
     }
 
     @MainActor
