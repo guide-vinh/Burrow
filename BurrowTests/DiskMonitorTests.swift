@@ -655,6 +655,8 @@ final class DiskMonitorTests: XCTestCase {
         var postFails = false
         var deleted: [SlackClient.PostedMessage] = []
         var deleteError: Error?
+        var deleteDelay: UInt64 = 0
+        var deleteAttempts = 0
         var postStarted = false
         var scanDelay: UInt64 = 0
         var partialScan = false
@@ -678,8 +680,8 @@ final class DiskMonitorTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 300_000_000)
     }
 
-    @MainActor
     /// Pass the same `suite` twice to simulate a relaunch (one cleanup covers both).
+    @MainActor
     private func makeVM(_ spy: Spy, token: String? = "xoxb-test", suite: String? = nil,
                         configure: (inout DiskMonitorSettings) -> Void) throws -> (DiskMonitorViewModel, () -> Void) {
         let suite = suite ?? "burrow-diskmonitor-\(UUID().uuidString)"
@@ -715,6 +717,8 @@ final class DiskMonitorTests: XCTestCase {
             return .init(channel: channel, ts: "\(spy.posts.count).000100")
         }
         deps.deleteMessage = { posted, _ in
+            spy.deleteAttempts += 1
+            if spy.deleteDelay > 0 { try await Task.sleep(nanoseconds: spy.deleteDelay) }
             if let error = spy.deleteError { throw error }
             spy.deleted.append(posted)
         }
@@ -826,7 +830,8 @@ final class DiskMonitorTests: XCTestCase {
 
         await vm.check()
         await vm.check()
-        await waitUntil { !vm.pendingAlertDeletes.isEmpty }
+        await waitUntil { spy.deleteAttempts == 1 }
+        await settle()
         XCTAssertEqual(vm.pendingAlertDeletes.map(\.ts), ["1.000100"])
         XCTAssertEqual(vm.lastAlert?.ts, "2.000100")
         XCTAssertEqual(vm.slackStatus, "Report sent to Slack.")
@@ -849,7 +854,8 @@ final class DiskMonitorTests: XCTestCase {
 
         await vm.check()
         await vm.check()
-        await settle()
+        await waitUntil { spy.deleteAttempts == 1 && vm.pendingAlertDeletes.isEmpty }
+        XCTAssertEqual(spy.deleteAttempts, 1)
         XCTAssertTrue(vm.pendingAlertDeletes.isEmpty)
         XCTAssertEqual(vm.lastAlert?.ts, "2.000100")
     }
@@ -861,6 +867,27 @@ final class DiskMonitorTests: XCTestCase {
         XCTAssertFalse(DiskMonitorViewModel.isTransient(SlackClient.SlackError.http(404)))
         XCTAssertFalse(DiskMonitorViewModel.isTransient(SlackClient.SlackError.api("cant_delete_message")))
         XCTAssertFalse(DiskMonitorViewModel.isTransient(SlackClient.SlackError.api("channel_not_found")))
+        XCTAssertFalse(DiskMonitorViewModel.isTransient(DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "not JSON"))))
+        XCTAssertFalse(DiskMonitorViewModel.isTransient(CancellationError()))
+    }
+
+    @MainActor
+    func testOldAlertIsSavedBeforeItsDeleteFinishes() async throws {
+        let spy = Spy()
+        spy.free["/"] = 5 * gb
+        spy.deleteDelay = 300_000_000
+        let suite = "burrow-diskmonitor-\(UUID().uuidString)"
+        let (vm, _) = try makeVM(spy, suite: suite) { _ in }
+        await vm.check()
+        await vm.check()
+        await waitUntil { spy.deleteAttempts == 1 }
+
+        // Quit mid-delete: the next launch still knows what to delete.
+        let (relaunched, cleanup) = try makeVM(spy, suite: suite) { _ in }
+        defer { cleanup() }
+        XCTAssertEqual(relaunched.pendingAlertDeletes.map(\.ts), ["1.000100"])
+        await waitUntil { vm.pendingAlertDeletes.isEmpty }
+        XCTAssertEqual(spy.deleted.map(\.ts), ["1.000100"])
     }
 
     @MainActor

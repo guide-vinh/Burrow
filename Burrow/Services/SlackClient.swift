@@ -10,7 +10,7 @@ struct SlackClient {
 
     /// Where a posted message lives: Slack's channel ID (even when posted to
     /// a channel name) and the message timestamp, which `chat.delete` needs.
-    struct PostedMessage: Codable, Equatable {
+    struct PostedMessage: Codable, Hashable {
         let channel: String
         let ts: String
     }

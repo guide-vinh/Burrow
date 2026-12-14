@@ -50,8 +50,8 @@ final class DiskMonitorViewModel: ObservableObject {
     /// The last low-disk alert in Slack, deleted once a newer alert is up.
     /// Kept across launches, while the monitor is off and across token changes.
     private static let lastAlertKey = "diskMonitorLastSlackAlert"
-    /// Old alerts whose delete failed for a reason that may pass (network,
-    /// rate limit); retried after the next alert is posted.
+    /// Old alerts still to delete: saved before the delete starts, so a quit
+    /// mid-delete doesn't lose them. Transient failures stay for the next alert.
     private static let pendingDeletesKey = "diskMonitorSlackAlertsToDelete"
     private static let maxPendingDeletes = 20
 
@@ -418,31 +418,36 @@ final class DiskMonitorViewModel: ObservableObject {
         set { store(newValue.isEmpty ? nil : newValue, Self.pendingDeletesKey) }
     }
 
+    /// Deletes in flight, so overlapping alerts don't delete the same message twice.
+    private var deletingAlerts: Set<SlackClient.PostedMessage> = []
+
     /// Records the new alert and deletes the previous one (plus any whose
     /// delete failed before) in the background, so a slow delete doesn't
     /// hold up the next check.
     private func replaceLastAlert(with posted: SlackClient.PostedMessage, token: String) {
-        var targets = pendingAlertDeletes
-        if let previous = lastAlert, previous != posted, !targets.contains(previous) { targets.append(previous) }
+        var pending = pendingAlertDeletes
+        if let previous = lastAlert, previous != posted, !pending.contains(previous) { pending.append(previous) }
+        pendingAlertDeletes = Array(pending.suffix(Self.maxPendingDeletes))
         lastAlert = posted
-        pendingAlertDeletes = []
+        let targets = pendingAlertDeletes.filter { !deletingAlerts.contains($0) }
         guard !targets.isEmpty else { return }
+        deletingAlerts.formUnion(targets)
         Task { [weak self] in await self?.deleteAlerts(targets, token: token) }
     }
 
     private func deleteAlerts(_ targets: [SlackClient.PostedMessage], token: String) async {
-        var retry: [SlackClient.PostedMessage] = []
         for target in targets {
+            var done = true
             do {
                 try await deps.deleteMessage(target, token)
             } catch {
                 logger.error("Deleting an old Slack alert failed: \(error.localizedDescription, privacy: .public)")
-                // Already gone, or posted under another app's token: drop it.
-                if Self.isTransient(error) { retry.append(target) }
+                // Retry only transient failures; others (already gone, another app's message) are dropped.
+                done = !Self.isTransient(error)
             }
+            deletingAlerts.remove(target)
+            if done { pendingAlertDeletes.removeAll { $0 == target } }
         }
-        guard !retry.isEmpty else { return }
-        pendingAlertDeletes = Array((pendingAlertDeletes + retry).suffix(Self.maxPendingDeletes))
     }
 
     /// A delete that failed this way may work later.
@@ -452,8 +457,10 @@ final class DiskMonitorViewModel: ObservableObject {
             return ["ratelimited", "internal_error", "fatal_error", "request_timeout", "service_unavailable"].contains(code)
         case SlackClient.SlackError.http(let status):
             return status == 429 || status >= 500
+        case is URLError:
+            return true
         default:
-            return true   // network errors
+            return false   // e.g. a non-JSON reply from a proxy, or cancellation
         }
     }
 
