@@ -16,8 +16,11 @@ final class DiskMonitorViewModel: ObservableObject {
     struct Dependencies {
         var readAll: ([String]) async -> [DiskMonitorReport.Reading] = { await DiskMonitorReport.readAll($0) }
         var scanTopFolders: () async -> DiskMonitorReport.TopFolders? = { await DiskMonitorReport.scanTopFolders() }
-        var post: (SlackClient.Message, _ token: String, _ channel: String) async throws -> Void = { message, token, channel in
+        var post: (SlackClient.Message, _ token: String, _ channel: String) async throws -> SlackClient.PostedMessage? = { message, token, channel in
             try await SlackClient(token: token).post(message, to: channel)
+        }
+        var deleteMessage: (SlackClient.PostedMessage, _ token: String) async throws -> Void = { posted, token in
+            try await SlackClient(token: token).delete(posted)
         }
         /// Asks for notification permission (may show the system prompt);
         /// true when banners may be shown.
@@ -44,6 +47,13 @@ final class DiskMonitorViewModel: ObservableObject {
     /// When the daily schedule last ran (or was set up), so a run missed
     /// while Burrow wasn't running is caught up at launch.
     private static let lastDailyRunKey = "diskMonitorLastDailyRun"
+    /// The last low-disk alert in Slack, deleted once a newer alert is up.
+    /// Kept across launches, while the monitor is off and across token changes.
+    private static let lastAlertKey = "diskMonitorLastSlackAlert"
+    /// Old alerts whose delete failed for a reason that may pass (network,
+    /// rate limit); retried after the next alert is posted.
+    private static let pendingDeletesKey = "diskMonitorSlackAlertsToDelete"
+    private static let maxPendingDeletes = 20
 
     @Published var settings: DiskMonitorSettings {
         didSet {
@@ -387,9 +397,76 @@ final class DiskMonitorViewModel: ObservableObject {
             host: s.displayName, readings: readings, threshold: s.thresholdPercent,
             topFolders: top, includeTopSection: wantTop, mentions: settings.slackMentions
         )
-        let posted = await post(message, token: token, channel: settings.slackChannel, success: "Report sent to Slack.")
+        let sent = await post(message, token: token, channel: settings.slackChannel, success: "Report sent to Slack.")
+        guard sent.ok else { return }
         // Any report listing an unreadable path reports its outage.
-        if posted && gen == generation { postedOutages.formUnion(failed) }
+        if gen == generation { postedOutages.formUnion(failed) }
+        // Only an alert replaces the previous alert; OK and outage-only
+        // reports leave it. Even if rescheduled meanwhile: the alert is up.
+        if alert, let ref = sent.ref { replaceLastAlert(with: ref, token: token) }
+    }
+
+    // MARK: - Replacing the previous alert
+
+    private(set) var lastAlert: SlackClient.PostedMessage? {
+        get { stored(Self.lastAlertKey) }
+        set { store(newValue, Self.lastAlertKey) }
+    }
+
+    private(set) var pendingAlertDeletes: [SlackClient.PostedMessage] {
+        get { stored(Self.pendingDeletesKey) ?? [] }
+        set { store(newValue.isEmpty ? nil : newValue, Self.pendingDeletesKey) }
+    }
+
+    /// Records the new alert and deletes the previous one (plus any whose
+    /// delete failed before) in the background, so a slow delete doesn't
+    /// hold up the next check.
+    private func replaceLastAlert(with posted: SlackClient.PostedMessage, token: String) {
+        var targets = pendingAlertDeletes
+        if let previous = lastAlert, previous != posted, !targets.contains(previous) { targets.append(previous) }
+        lastAlert = posted
+        pendingAlertDeletes = []
+        guard !targets.isEmpty else { return }
+        Task { [weak self] in await self?.deleteAlerts(targets, token: token) }
+    }
+
+    private func deleteAlerts(_ targets: [SlackClient.PostedMessage], token: String) async {
+        var retry: [SlackClient.PostedMessage] = []
+        for target in targets {
+            do {
+                try await deps.deleteMessage(target, token)
+            } catch {
+                logger.error("Deleting an old Slack alert failed: \(error.localizedDescription, privacy: .public)")
+                // Already gone, or posted under another app's token: drop it.
+                if Self.isTransient(error) { retry.append(target) }
+            }
+        }
+        guard !retry.isEmpty else { return }
+        pendingAlertDeletes = Array((pendingAlertDeletes + retry).suffix(Self.maxPendingDeletes))
+    }
+
+    /// A delete that failed this way may work later.
+    nonisolated static func isTransient(_ error: Error) -> Bool {
+        switch error {
+        case SlackClient.SlackError.api(let code):
+            return ["ratelimited", "internal_error", "fatal_error", "request_timeout", "service_unavailable"].contains(code)
+        case SlackClient.SlackError.http(let status):
+            return status == 429 || status >= 500
+        default:
+            return true   // network errors
+        }
+    }
+
+    private func stored<T: Decodable>(_ key: String) -> T? {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+    }
+
+    private func store<T: Encodable>(_ value: T?, _ key: String) {
+        if let value, let data = try? JSONEncoder().encode(value) {
+            defaults.set(data, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     /// The cached list while it's fresh and no new path became low;
@@ -418,16 +495,18 @@ final class DiskMonitorViewModel: ObservableObject {
         await post(message, token: token, channel: settings.slackChannel, success: "Test message sent.")
     }
 
+    /// `ref` is where the message landed, when Slack said.
     @discardableResult
-    private func post(_ message: SlackClient.Message, token: String, channel: String, success: String) async -> Bool {
+    private func post(_ message: SlackClient.Message, token: String, channel: String,
+                      success: String) async -> (ok: Bool, ref: SlackClient.PostedMessage?) {
         do {
-            try await deps.post(message, token, channel)
+            let ref = try await deps.post(message, token, channel)
             slackStatus = success
-            return true
+            return (true, ref)
         } catch {
             logger.error("Slack post failed: \(error.localizedDescription, privacy: .public)")
             slackStatus = Self.explain(error)
-            return false
+            return (false, nil)
         }
     }
 
