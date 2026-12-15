@@ -199,7 +199,7 @@ struct MonitoringSlackSection: View {
 
     var body: some View {
         Section("Slack (optional)") {
-            Text("Leave empty to get macOS notifications only. The Slack app needs the chat:write scope, and the bot must be invited to the channel. Each new low-disk alert replaces the previous one.")
+            Text("Leave empty to get macOS notifications only. The Slack app needs the chat:write scope, and the bot must be invited to the channel. Each new low-disk alert replaces the previous one. Optional: add the channels:history scope (groups:history for a private channel) to keep alerts that people replied to in a thread.")
                 .font(.captionM)
                 .foregroundStyle(Color.fgSecondary)
 

@@ -22,6 +22,9 @@ final class DiskMonitorViewModel: ObservableObject {
         var deleteMessage: (SlackClient.PostedMessage, _ token: String) async throws -> Void = { posted, token in
             try await SlackClient(token: token).delete(posted)
         }
+        var replyCount: (SlackClient.PostedMessage, _ token: String) async throws -> Int = { posted, token in
+            try await SlackClient(token: token).replyCount(of: posted)
+        }
         /// Asks for notification permission (may show the system prompt);
         /// true when banners may be shown.
         var authorize: () async -> Bool = { await DiskMonitorNotifier.authorize() }
@@ -439,14 +442,30 @@ final class DiskMonitorViewModel: ObservableObject {
         for target in targets {
             var done = true
             do {
-                try await deps.deleteMessage(target, token)
+                if try await hasReplies(target, token: token) {
+                    // Deleting it would leave "This message was deleted" over the discussion.
+                    logger.info("Keeping an old Slack alert: people replied in its thread")
+                } else {
+                    try await deps.deleteMessage(target, token)
+                }
             } catch {
-                logger.error("Deleting an old Slack alert failed: \(error.localizedDescription, privacy: .public)")
+                logger.error("Replacing an old Slack alert failed: \(error.localizedDescription, privacy: .public)")
                 // Retry only transient failures; others (already gone, another app's message) are dropped.
                 done = !Self.isTransient(error)
             }
             deletingAlerts.remove(target)
             if done { pendingAlertDeletes.removeAll { $0 == target } }
+        }
+    }
+
+    /// Only a transient lookup failure is thrown (retried with the next alert).
+    /// Any other (no `channels:history` scope, bot not in the channel, message
+    /// already gone) counts as no replies, so the alert is deleted as before.
+    private func hasReplies(_ posted: SlackClient.PostedMessage, token: String) async throws -> Bool {
+        do {
+            return try await deps.replyCount(posted, token) > 0
+        } catch where !Self.isTransient(error) {
+            return false
         }
     }
 

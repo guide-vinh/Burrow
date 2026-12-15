@@ -447,6 +447,37 @@ final class DiskMonitorTests: XCTestCase {
         XCTAssertNil(posted)
     }
 
+    func testReplyCountReadsTheThreadParent() async throws {
+        let client = SlackClient(token: "xoxb-t", session: SlackStub.session(
+            reply: #"{"ok":true,"messages":[{"ts":"1.2","reply_count":3},{"ts":"1.3"}],"has_more":true}"#))
+        let count = try await client.replyCount(of: .init(channel: "C999", ts: "1.2"))
+        XCTAssertEqual(count, 3)
+        let request = try XCTUnwrap(SlackStub.lastRequest)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.url?.absoluteString, "https://slack.com/api/conversations.replies?channel=C999&ts=1.2&limit=1")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer xoxb-t")
+    }
+
+    func testReplyCountIsZeroWithoutAThread() async throws {
+        let client = SlackClient(token: "xoxb-t", session: SlackStub.session(
+            reply: #"{"ok":true,"messages":[{"ts":"1.2"}]}"#))
+        let count = try await client.replyCount(of: .init(channel: "C999", ts: "1.2"))
+        XCTAssertEqual(count, 0)
+    }
+
+    func testReplyCountSurfacesSlackError() async {
+        let client = SlackClient(token: "xoxb-t", session: SlackStub.session(
+            reply: #"{"ok":false,"error":"missing_scope"}"#))
+        do {
+            _ = try await client.replyCount(of: .init(channel: "C999", ts: "1.2"))
+            XCTFail("expected an error")
+        } catch SlackClient.SlackError.api(let code) {
+            XCTAssertEqual(code, "missing_scope")
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+    }
+
     func testDeleteSurfacesSlackError() async {
         let client = SlackClient(token: "xoxb-t", session: SlackStub.session(
             reply: #"{"ok":false,"error":"message_not_found"}"#))
@@ -657,6 +688,9 @@ final class DiskMonitorTests: XCTestCase {
         var deleteError: Error?
         var deleteDelay: UInt64 = 0
         var deleteAttempts = 0
+        /// Thread replies per message `ts`; `replyError` fails the lookup.
+        var replies: [String: Int] = [:]
+        var replyError: Error?
         /// Offsets post timestamps, so two spies never hand out the same `ts`.
         var tsBase = 0
         var postStarted = false
@@ -718,6 +752,10 @@ final class DiskMonitorTests: XCTestCase {
             spy.posts.append((msg, token, channel))
             return .init(channel: channel, ts: "\(spy.tsBase + spy.posts.count).000100")
         }
+        deps.replyCount = { posted, _ in
+            if let error = spy.replyError { throw error }
+            return spy.replies[posted.ts] ?? 0
+        }
         deps.deleteMessage = { posted, _ in
             spy.deleteAttempts += 1
             if spy.deleteDelay > 0 { try await Task.sleep(nanoseconds: spy.deleteDelay) }
@@ -777,6 +815,63 @@ final class DiskMonitorTests: XCTestCase {
         await waitUntil { !spy.deleted.isEmpty }
         XCTAssertEqual(spy.deleted, [.init(channel: "C0123ABCD", ts: "1.000100")])
         XCTAssertEqual(vm.lastAlert?.ts, "2.000100")
+    }
+
+    @MainActor
+    func testAlertWithThreadRepliesIsKept() async throws {
+        let spy = Spy()
+        spy.free["/"] = 5 * gb
+        spy.replies["1.000100"] = 2
+        let (vm, cleanup) = try makeVM(spy) { _ in }
+        defer { cleanup() }
+
+        await vm.check()
+        await vm.check()
+        await waitUntil { vm.pendingAlertDeletes.isEmpty }
+        await settle()
+        XCTAssertEqual(spy.deleteAttempts, 0, "a discussed alert stays in the channel")
+        XCTAssertTrue(vm.pendingAlertDeletes.isEmpty, "and isn't tried again")
+
+        await vm.check()   // alert 2 has no replies: deleted as usual
+        await waitUntil { !spy.deleted.isEmpty }
+        XCTAssertEqual(spy.deleted.map(\.ts), ["2.000100"])
+    }
+
+    @MainActor
+    func testAlertIsDeletedWhenRepliesCantBeRead() async throws {
+        // No channels:history scope; bot not in the channel (posted with chat:write.public).
+        for code in ["missing_scope", "channel_not_found"] {
+            let spy = Spy()
+            spy.free["/"] = 5 * gb
+            spy.replyError = SlackClient.SlackError.api(code)
+            let (vm, cleanup) = try makeVM(spy) { _ in }
+            defer { cleanup() }
+
+            await vm.check()
+            await vm.check()
+            await waitUntil { !spy.deleted.isEmpty }
+            XCTAssertEqual(spy.deleted.map(\.ts), ["1.000100"], code)
+        }
+    }
+
+    @MainActor
+    func testReplyLookupFailingTransientlyIsRetried() async throws {
+        let spy = Spy()
+        spy.free["/"] = 5 * gb
+        spy.replyError = URLError(.timedOut)
+        let (vm, cleanup) = try makeVM(spy) { _ in }
+        defer { cleanup() }
+
+        await vm.check()
+        await vm.check()
+        await settle()
+        XCTAssertEqual(spy.deleteAttempts, 0)
+        XCTAssertEqual(vm.pendingAlertDeletes.map(\.ts), ["1.000100"])
+
+        spy.replyError = nil
+        await vm.check()
+        await waitUntil { spy.deleted.count == 2 }
+        XCTAssertTrue(vm.pendingAlertDeletes.isEmpty)
     }
 
     @MainActor

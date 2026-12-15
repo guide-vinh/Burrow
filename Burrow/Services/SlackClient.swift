@@ -3,6 +3,7 @@ import Foundation
 /// Posts messages to Slack via `chat.postMessage` (and removes them with
 /// `chat.delete`) with a bot token (xoxb-…) the user supplies. Needs the
 /// `chat:write` scope, and the bot must be invited to the channel.
+/// `replyCount` also needs `channels:history` (`groups:history` for private channels).
 struct SlackClient {
     let token: String
     var session: URLSession = .shared
@@ -91,6 +92,24 @@ struct SlackClient {
         _ = try await call("chat.delete", body: posted)
     }
 
+    /// How many thread replies a message has (0 when it has no thread).
+    func replyCount(of posted: PostedMessage) async throws -> Int {
+        struct Reply: Decodable {
+            struct Message: Decodable {
+                let replyCount: Int?
+                enum CodingKeys: String, CodingKey { case replyCount = "reply_count" }
+            }
+            let messages: [Message]?
+        }
+        let data = try await get("conversations.replies", query: [
+            URLQueryItem(name: "channel", value: posted.channel),
+            URLQueryItem(name: "ts", value: posted.ts),
+            URLQueryItem(name: "limit", value: "1"),
+        ])
+        // The first message is the thread's parent: the one asked about.
+        return try JSONDecoder().decode(Reply.self, from: data).messages?.first?.replyCount ?? 0
+    }
+
     private struct Status: Decodable {
         let ok: Bool
         let error: String?
@@ -100,10 +119,21 @@ struct SlackClient {
     private func call(_ method: String, body: some Encodable) async throws -> Data {
         var request = URLRequest(url: apiBase.appendingPathComponent(method), timeoutInterval: 15)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
+        return try await send(request)
+    }
 
+    /// GETs a read method (these take query parameters, not JSON).
+    private func get(_ method: String, query: [URLQueryItem]) async throws -> Data {
+        var components = URLComponents(url: apiBase.appendingPathComponent(method), resolvingAgainstBaseURL: false)!
+        components.queryItems = query
+        return try await send(URLRequest(url: components.url!, timeoutInterval: 15))
+    }
+
+    private func send(_ request: URLRequest) async throws -> Data {
+        var request = request
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let (data, response) = try await session.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw SlackError.http(http.statusCode)
