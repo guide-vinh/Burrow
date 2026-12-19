@@ -53,6 +53,7 @@ struct CleanView: View {
                         }
                         NodeModulesSection(vm: vm)
                         FlutterProjectSection(vm: vm)
+                        GitWorktreeSection(vm: vm)
                         DockerCacheSection(vm: vm)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
