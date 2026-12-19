@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Sidebar shell. Holds the primary destinations (Clean, Uninstall,
-/// Analyze, Licenses, Monitoring, Status) plus a Settings row at the
+/// Analyze, Licenses, Security, Monitoring, Status) plus a Settings row at the
 /// bottom. Detail area switches manually based on `selection`. We avoid
 /// `NavigationView` — its underlying NSSplitViewController re-runs its
 /// column-sizing pass when the detail identity changes, which makes the
@@ -20,6 +20,7 @@ struct RootView: View {
     @StateObject private var uninstallVM = UninstallViewModel()
     @StateObject private var analyzeVM = AnalyzeViewModel()
     @StateObject private var licenseVM = LicenseViewModel()
+    @StateObject private var securityVM = SecurityViewModel()
     // Owned by BurrowApp: the monitor keeps running when no window is open.
     @EnvironmentObject private var diskMonitor: DiskMonitorViewModel
     @StateObject private var hostWindow = HostWindow()
@@ -153,6 +154,7 @@ struct RootView: View {
         case .uninstall: UninstallView(vm: uninstallVM)
         case .analyze:   AnalyzeView(vm: analyzeVM)
         case .licenses:  LicenseView(vm: licenseVM)
+        case .security:  SecurityView(vm: securityVM)
         case .status:    placeholder(for: .status)
         case .monitoring: MonitoringView(vm: diskMonitor)
         }
@@ -182,6 +184,7 @@ enum SidebarDestination: String, CaseIterable, Hashable {
     case uninstall
     case analyze
     case licenses
+    case security
     case monitoring
     case status
 
@@ -191,6 +194,7 @@ enum SidebarDestination: String, CaseIterable, Hashable {
         case .uninstall: return "Uninstall"
         case .analyze:   return "Analyze"
         case .licenses:  return "Licenses"
+        case .security:  return "Security"
         case .status:    return "Status"
         case .monitoring: return "Monitoring"
         }
@@ -202,6 +206,7 @@ enum SidebarDestination: String, CaseIterable, Hashable {
         case .uninstall: return Iconography.sfSymbol(for: "package-x")
         case .analyze:   return Iconography.sfSymbol(for: "chart-pie")
         case .licenses:  return Iconography.sfSymbol(for: "badge-check")
+        case .security:  return "shield.lefthalf.filled"
         case .status:    return Iconography.sfSymbol(for: "activity")
         case .monitoring: return Iconography.sfSymbol(for: "hard-drive")
         }

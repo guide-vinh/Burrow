@@ -50,8 +50,12 @@ private final class TooltipPanel {
 
         label.stringValue = text
         label.preferredMaxLayoutWidth = Self.maxWidth
-        var size = label.intrinsicContentSize
-        size.width = min(size.width, Self.maxWidth)
+        // Measure the wrapped text: `intrinsicContentSize` reports a single
+        // line for long unbroken text (paths), which cut the rest off.
+        let bounds = NSRect(x: 0, y: 0, width: Self.maxWidth, height: .greatestFiniteMagnitude)
+        var size = label.cell?.cellSize(forBounds: bounds) ?? label.intrinsicContentSize
+        size.width = min(ceil(size.width), Self.maxWidth)
+        size.height = ceil(size.height)
         label.frame = NSRect(x: Self.padH, y: Self.padV, width: size.width, height: size.height)
 
         // Resolve dynamic colors at show-time so appearance switches are honored.
