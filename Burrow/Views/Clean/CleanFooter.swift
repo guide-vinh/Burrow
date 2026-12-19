@@ -10,7 +10,8 @@ struct CleanFooter: View {
 
     var body: some View {
         HStack(spacing: Spacing.md) {
-            if !vm.scanResults.isEmpty || !vm.nodeModulesEntries.isEmpty || !vm.flutterProjects.isEmpty {
+            if !vm.scanResults.isEmpty || !vm.nodeModulesEntries.isEmpty || !vm.flutterProjects.isEmpty
+                || !vm.worktreeEntries.isEmpty {
                 Text(selectionSummary)
                     .font(.bodyS)
                     .foregroundStyle(Color.fgSecondary)
@@ -45,13 +46,19 @@ struct CleanFooter: View {
         let paths = vm.combinedSelectedItemCount
         let word = paths == 1 ? "path" : "paths"
         let bytes = vm.combinedSelectedBytes.formatted(.byteCount(style: .file))
-        return "\(paths) \(word) (\(bytes)) will be deleted immediately, bypassing the Trash. This cannot be undone."
+        var message = "\(paths) \(word) (\(bytes)) will be deleted immediately, bypassing the Trash. This cannot be undone."
+        let risky = vm.selectedRiskyWorktreeCount
+        if risky > 0 {
+            message += " \(risky) selected \(risky == 1 ? "worktree or session folder is" : "worktree or session folders are") not suggested and may hold work in progress."
+        }
+        return message
     }
 
     private var selectionSummary: String {
         let cats = vm.selectedCategoryCount
         let nm = vm.nodeModulesSelection.count
         let fl = vm.flutterSelection.count
+        let wt = vm.worktreeSelection.count
         let paths = vm.combinedSelectedItemCount
         let bytes = vm.combinedSelectedBytes
             .formatted(.byteCount(style: .file))
@@ -65,6 +72,9 @@ struct CleanFooter: View {
         }
         if fl > 0 {
             parts.append("\(fl) Flutter")
+        }
+        if wt > 0 {
+            parts.append("\(wt) worktree/session \(wt == 1 ? "folder" : "folders")")
         }
         let pathWord = paths == 1 ? "path" : "paths"
         parts.append("\(paths) \(pathWord)")

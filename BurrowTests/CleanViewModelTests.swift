@@ -655,4 +655,137 @@ final class CleanViewModelTests: XCTestCase {
         XCTAssertEqual(filtered.map(\.id), ["cmd"],
                        "command rules should never be hidden — we can't probe without running")
     }
+
+    // MARK: - Git worktrees
+
+    private func worktree(_ name: String, suggested: Bool) throws -> GitWorktreeEntry {
+        let url = fixture.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try Data(repeating: 0x01, count: 64).write(to: url.appendingPathComponent("f"))
+        return GitWorktreeEntry(
+            url: url, repoURL: fixture.appendingPathComponent("repo"), branch: name,
+            totalBytes: 64, lastActivity: Date(timeIntervalSince1970: 0), isLocked: false,
+            status: .init(changedFiles: suggested ? 0 : 3, unpushedCommits: 0, orphanCommits: 0, lastCommitDate: nil)
+        )
+    }
+
+    func testSelectSuggestedWorktreesTicksOnlySafeOnes() throws {
+        let vm = CleanViewModel(log: freshLog())
+        let safe = try worktree("safe", suggested: true)
+        let dirty = try worktree("dirty", suggested: false)
+        vm.setWorktreeEntries([safe, dirty])
+        vm.worktreeSelection = [dirty.url]
+
+        vm.selectSuggestedWorktrees()
+
+        XCTAssertEqual(vm.worktreeSelection, [safe.url], "replaces the selection with the suggested set")
+        XCTAssertEqual(vm.selectedRiskyWorktreeCount, 0)
+        vm.worktreeSelection.insert(dirty.url)
+        XCTAssertEqual(vm.selectedRiskyWorktreeCount, 1)
+    }
+
+    func testSelectAllNeverTicksWorktreesButClearingUnticksThem() throws {
+        let vm = CleanViewModel(catalog: syntheticCatalog(defaultEnabled: false), log: freshLog())
+        let safe = try worktree("safe", suggested: true)
+        vm.setWorktreeEntries([safe])
+
+        vm.toggleSelectAll()   // none → all
+        XCTAssertTrue(vm.allItemsSelected)
+        XCTAssertTrue(vm.worktreeSelection.isEmpty, "Select all never ticks a worktree")
+
+        vm.worktreeSelection = [safe.url]
+        vm.toggleSelectAll()   // all → none
+        XCTAssertTrue(vm.worktreeSelection.isEmpty, "clearing must not leave hidden worktree ticks")
+    }
+
+    func testApplyAllDryRunKeepsWorktreeAndRealRunTrashesIt() async throws {
+        let vm = CleanViewModel(log: freshLog())
+        let safe = try worktree("safe", suggested: true)
+        vm.setWorktreeEntries([safe])
+        vm.worktreeSelection = [safe.url]
+
+        vm.dryRun = true
+        await vm.applyAll()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: safe.url.path))
+        XCTAssertEqual(vm.worktreeEntries.count, 1)
+        XCTAssertEqual(vm.previewBanner?.items, 1)
+
+        vm.dryRun = false
+        await vm.applyAll()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: safe.url.path), "moved to the Trash")
+        XCTAssertTrue(vm.worktreeEntries.isEmpty)
+        XCTAssertTrue(vm.worktreeSelection.isEmpty)
+        XCTAssertNil(vm.lastError)
+    }
+
+    func testSetWorktreeEntriesDropsTicksOnVanishedWorktrees() throws {
+        let vm = CleanViewModel(log: freshLog())
+        let a = try worktree("a", suggested: true)
+        let b = try worktree("b", suggested: true)
+        vm.setWorktreeEntries([a, b])
+        vm.worktreeSelection = [a.url, b.url]
+        vm.setWorktreeEntries([b])
+        XCTAssertEqual(vm.worktreeSelection, [b.url])
+    }
+
+    func testIsInsideMatchesSelfAndDescendantsOnly() {
+        let root = URL(fileURLWithPath: "/r/wt")
+        XCTAssertTrue(CleanViewModel.isInside(URL(fileURLWithPath: "/r/wt"), anyOf: [root]))
+        XCTAssertTrue(CleanViewModel.isInside(URL(fileURLWithPath: "/r/wt/app/node_modules"), anyOf: [root]))
+        XCTAssertFalse(CleanViewModel.isInside(URL(fileURLWithPath: "/r/wt2/node_modules"), anyOf: [root]))
+        XCTAssertFalse(CleanViewModel.isInside(URL(fileURLWithPath: "/r/wt"), anyOf: []))
+    }
+
+    func testRescanDropsATickOnAWorktreeThatBecameRisky() throws {
+        let vm = CleanViewModel(log: freshLog())
+        let a = try worktree("a", suggested: true)
+        let chosen = try worktree("chosen", suggested: false)
+        vm.setWorktreeEntries([a, chosen])
+        vm.worktreeSelection = [a.url, chosen.url]
+
+        var aNowBusy = a
+        aNowBusy.isUsedByProcess = true
+        vm.setWorktreeEntries([aNowBusy, chosen])
+
+        XCTAssertEqual(vm.worktreeSelection, [chosen.url],
+                       "a safe tick must not carry over to a folder that became risky; a deliberate risky tick stays")
+    }
+
+    func testTrashLeavesAFolderThatIsInUseNow() async throws {
+        let vm = CleanViewModel(log: freshLog())
+        let busy = try worktree("busy", suggested: true)
+        let free = try worktree("free", suggested: true)
+        vm.setWorktreeEntries([busy, free])
+        vm.worktreeSelection = [busy.url, free.url]
+        vm.worktreesInUse = { _ in [busy.url] }
+        vm.dryRun = true
+
+        await vm.applyAll()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: busy.url.path))
+        XCTAssertEqual(vm.previewBanner?.items, 1, "only the free one is handled")
+        XCTAssertTrue(vm.lastError?.contains("in use") == true, vm.lastError ?? "nil")
+    }
+
+    func testTrashLeavesEverythingWhenUseCantBeChecked() async throws {
+        let vm = CleanViewModel(log: freshLog())
+        let a = try worktree("a", suggested: true)
+        vm.setWorktreeEntries([a])
+        vm.worktreeSelection = [a.url]
+        vm.worktreesInUse = { _ in nil }
+        vm.dryRun = false
+
+        await vm.applyAll()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: a.url.path))
+        XCTAssertEqual(vm.worktreeEntries.count, 1)
+        XCTAssertNotNil(vm.lastError)
+    }
+
+    func testWorktreeUsedByAProcessIsNotSuggested() throws {
+        var a = try worktree("a", suggested: true)
+        XCTAssertTrue(a.isSuggested())
+        a.isUsedByProcess = true
+        XCTAssertEqual(a.cautions(), [.usedByProcess])
+    }
 }

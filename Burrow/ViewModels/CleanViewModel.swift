@@ -36,6 +36,14 @@ final class CleanViewModel: ObservableObject {
     @Published private(set) var isScanningFlutterProjects: Bool = false
     @Published var flutterSort: FlutterSort = .pubspecMtime
 
+    // Git worktrees section. Never part of "Select all": a worktree can
+    // hold uncommitted work, so each one is ticked on purpose (or via
+    // `selectSuggestedWorktrees()`).
+    @Published private(set) var worktreeEntries: [GitWorktreeEntry] = []
+    @Published var worktreeSelection: Set<URL> = []
+    @Published private(set) var isScanningWorktrees: Bool = false
+    @Published var worktreeSort: WorktreeSort = .size
+
     // Docker section (IRREVERSIBLE — runs `docker … prune`, never trash)
     @Published private(set) var dockerCacheEntries: [DockerCacheEntry] = []
     @Published var dockerSelection: Set<DockerCacheEntry.Kind> = []
@@ -357,16 +365,18 @@ final class CleanViewModel: ObservableObject {
             || isScanningNodeModules
             || isScanningFlutterProjects
             || isScanningDockerCache
+            || isScanningWorktrees
     }
 
     /// Combined item count for the footer label — categories + project caches.
     var combinedSelectedItemCount: Int {
-        selectedItemCount + nodeModulesSelection.count + flutterSelection.count
+        selectedItemCount + nodeModulesSelection.count + flutterSelection.count + worktreeSelection.count
     }
 
     /// Combined byte total for the footer label.
     var combinedSelectedBytes: Int64 {
-        selectedTotalBytes + nodeModulesSelectedBytes + flutterSelectedBytes
+        selectedTotalBytes + worktreeSelectedBytes
+            + projectCacheBytes(selectedOnly: true, outside: selectedWorktreeURLs)
     }
 
     /// Combined reclaimable across all lists — drives the header
@@ -375,9 +385,9 @@ final class CleanViewModel: ObservableObject {
     /// `pruneSelectedDocker`).
     var combinedReclaimable: Int64 {
         totalReclaimable
-            + nodeModulesEntries.reduce(0) { $0 + $1.totalBytes }
-            + flutterProjects.reduce(0) { $0 + $1.totalBytes }
+            + projectCacheBytes(selectedOnly: false, outside: worktreeEntries.map(\.url))
             + dockerCacheEntries.reduce(0) { $0 + $1.reclaimableBytes }
+            + worktreeEntries.reduce(0) { $0 + $1.totalBytes }
     }
 
     /// True iff there's at least one selection across categories, node_modules,
@@ -386,6 +396,7 @@ final class CleanViewModel: ObservableObject {
         selectedItemCount > 0
             || !nodeModulesSelection.isEmpty
             || !flutterSelection.isEmpty
+            || !worktreeSelection.isEmpty
     }
 
     /// Number of selected categories — i.e. how many checkboxes the
@@ -467,6 +478,9 @@ final class CleanViewModel: ObservableObject {
             selectedCategoryIds = []
             nodeModulesSelection = []
             flutterSelection = []
+            // Worktrees are never selected by "Select all", but clearing
+            // means clearing: nothing may stay ticked out of sight.
+            worktreeSelection = []
         } else {
             selectedCategoryIds = Set(categories.map(\.id))
             nodeModulesSelection = Set(nodeModulesEntries.map(\.url))
@@ -535,7 +549,8 @@ final class CleanViewModel: ObservableObject {
         async let b: () = scanNodeModules()
         async let c: () = scanFlutterProjects()
         async let d: () = scanDockerCache()
-        _ = await (a, b, c, d)
+        async let e: () = scanWorktrees()
+        _ = await (a, b, c, d, e)
     }
 
     /// Apply every selection — categories + node_modules + Flutter caches.
@@ -546,13 +561,19 @@ final class CleanViewModel: ObservableObject {
         let hasCategories = selectedItemCount > 0
         let hasNodeModules = !nodeModulesSelection.isEmpty
         let hasFlutter = !flutterSelection.isEmpty
-        guard hasCategories || hasNodeModules || hasFlutter else { return }
+        let hasWorktrees = !worktreeSelection.isEmpty
+        guard hasCategories || hasNodeModules || hasFlutter || hasWorktrees else { return }
 
         lastError = nil
         let blocked = categoriesBlockedByRunningApps
 
         var tally = RunTally()
+        worktreesHandledThisRun = []
+        defer { worktreesHandledThisRun = [] }
         if hasCategories { tally.add(await runApply(permanently: permanently)) }
+        // Worktrees before project caches: a selected node_modules or Flutter
+        // project inside a trashed worktree then counts as already gone.
+        if hasWorktrees { tally.add(await runTrashWorktrees(permanently: permanently)) }
         if hasNodeModules { tally.add(await runTrashNodeModules(permanently: permanently)) }
         if hasFlutter { tally.add(await runTrashFlutterProjects(permanently: permanently)) }
 
@@ -611,6 +632,11 @@ final class CleanViewModel: ObservableObject {
         var bytesReclaimed: Int64 = 0
 
         for entry in targets {
+            // Went with its worktree earlier in this run (or would have, in a dry run).
+            if Self.isInside(entry.url, anyOf: worktreesHandledThisRun) {
+                vanished.insert(entry.url)
+                continue
+            }
             do {
                 let bytes = permanently
                     ? try await SafeFileOps.permanentlyDelete(entry.url, dryRun: dryRun)
@@ -639,6 +665,177 @@ final class CleanViewModel: ObservableObject {
             let gone = removed.union(vanished)
             nodeModulesEntries.removeAll { gone.contains($0.url) }
             nodeModulesSelection.subtract(gone)
+        }
+        tally.items = removed.count
+        tally.bytes = bytesReclaimed
+        return tally
+    }
+
+    // MARK: - Git worktrees
+
+    /// Sort key for the worktree list.
+    enum WorktreeSort: String, CaseIterable, Identifiable {
+        case size          // descending size
+        case lastActivity  // oldest first
+        case repository    // grouped by repository, then name
+
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .size:         return "Size"
+            case .lastActivity: return "Last activity"
+            case .repository:   return "Repository"
+            }
+        }
+    }
+
+    var sortedWorktrees: [GitWorktreeEntry] {
+        switch worktreeSort {
+        case .size:
+            return worktreeEntries.sorted { $0.totalBytes > $1.totalBytes }
+        case .lastActivity:
+            return worktreeEntries.sorted { $0.lastActivity < $1.lastActivity }
+        case .repository:
+            return worktreeEntries.sorted {
+                ($0.repoName.lowercased(), $0.name.lowercased()) < ($1.repoName.lowercased(), $1.name.lowercased())
+            }
+        }
+    }
+
+    var worktreeSelectedBytes: Int64 {
+        worktreeEntries
+            .filter { worktreeSelection.contains($0.url) }
+            .reduce(0) { $0 + $1.totalBytes }
+    }
+
+    /// Worktrees safe to trash (see `GitWorktreeEntry.isSuggested`).
+    var suggestedWorktrees: [GitWorktreeEntry] {
+        worktreeEntries.filter { $0.isSuggested() }
+    }
+
+    /// Selected worktrees that hold something at risk (uncommitted edits,
+    /// orphan commits, a lock, recent activity, unknown status). Drives
+    /// the extra warning in the Delete confirmation.
+    var selectedRiskyWorktreeCount: Int {
+        worktreeEntries.filter { worktreeSelection.contains($0.url) && !$0.isSuggested() }.count
+    }
+
+    /// Select exactly the suggested worktrees; other worktree ticks are cleared.
+    func selectSuggestedWorktrees() {
+        worktreeSelection = Set(suggestedWorktrees.map(\.url))
+    }
+
+    /// Find linked git worktrees under `~/` and read their git status.
+    func scanWorktrees() async {
+        isScanningWorktrees = true
+        defer { isScanningWorktrees = false }
+
+        let entries = await GitWorktreeScanner().scanHomeDirectory()
+        setWorktreeEntries(entries)
+        logger.info("worktree scan: \(entries.count, privacy: .public) worktrees")
+    }
+
+    /// Installs a scan result, dropping ticks on worktrees that are gone
+    /// and on ones that were suggested but no longer are (work started in
+    /// it, its session resumed): a tick given to a safe folder must not
+    /// carry over to a risky one. Ticks the user put on a folder that was
+    /// already not suggested stay.
+    /// Internal so tests can feed entries without walking the disk.
+    func setWorktreeEntries(_ entries: [GitWorktreeEntry]) {
+        let wasSuggested = Set(worktreeEntries.filter { $0.isSuggested() }.map(\.url))
+        worktreeEntries = entries
+        let keep = Set(entries.filter { !wasSuggested.contains($0.url) || $0.isSuggested() }.map(\.url))
+        worktreeSelection.formIntersection(keep)
+    }
+
+    /// Re-checks, just before trashing, which folders are in use now:
+    /// a scan can be hours old. Injectable for tests.
+    var worktreesInUse: ([GitWorktreeEntry]) async -> Set<URL>? = { entries in
+        await Task.detached { ClaudeSessionScanner.foldersInUse(entries) }.value
+    }
+
+    private var selectedWorktreeURLs: [URL] {
+        worktreeEntries.map(\.url).filter { worktreeSelection.contains($0) }
+    }
+
+    /// Worktrees trashed (or previewed) so far in the current `applyAll`.
+    /// node_modules / Flutter caches inside them are not handled twice.
+    private var worktreesHandledThisRun: [URL] = []
+
+    /// True if `url` is one of `roots` or inside one.
+    nonisolated static func isInside(_ url: URL, anyOf roots: [URL]) -> Bool {
+        let path = url.standardizedFileURL.path
+        return roots.contains { root in
+            let r = root.standardizedFileURL.path
+            return path == r || path.hasPrefix(r + "/")
+        }
+    }
+
+    /// node_modules + Flutter bytes (all, or only the selected ones), leaving
+    /// out anything inside `worktrees`: those bytes are already in the
+    /// worktree's own size.
+    private func projectCacheBytes(selectedOnly: Bool, outside worktrees: [URL]) -> Int64 {
+        let nm = nodeModulesEntries.filter {
+            (!selectedOnly || nodeModulesSelection.contains($0.url)) && !Self.isInside($0.url, anyOf: worktrees)
+        }
+        let fl = flutterProjects.filter {
+            (!selectedOnly || flutterSelection.contains($0.projectURL)) && !Self.isInside($0.projectURL, anyOf: worktrees)
+        }
+        return nm.reduce(0) { $0 + $1.totalBytes } + fl.reduce(0) { $0 + $1.totalBytes }
+    }
+
+    /// Trash (or permanently delete) each selected worktree folder. The
+    /// repository's branches and its `.git/worktrees` bookkeeping are left
+    /// alone, so a worktree restored from the Trash works again;
+    /// `git worktree prune` clears the bookkeeping once it's gone for good.
+    private func runTrashWorktrees(permanently: Bool) async -> RunTally {
+        var tally = RunTally()
+        let targets = worktreeEntries.filter { worktreeSelection.contains($0.url) }
+        var removed: Set<URL> = []
+        var vanished: Set<URL> = []
+        var bytesReclaimed: Int64 = 0
+
+        // Never pull a folder out from under a running program or an open
+        // session; if that can't be checked, leave them all.
+        let inUse = await worktreesInUse(targets)
+
+        for entry in targets {
+            if inUse == nil || inUse?.contains(entry.url) == true {
+                tally.failures += 1
+                tally.noteFailure(inUse == nil
+                    ? "Couldn't check whether \(entry.name) is in use, so it was left alone."
+                    : "\(entry.name) is in use by a running program or an open session, so it was left alone.")
+                continue
+            }
+            do {
+                let bytes = permanently
+                    ? try await SafeFileOps.permanentlyDelete(entry.url, dryRun: dryRun)
+                    : try await SafeFileOps.trash(entry.url, dryRun: dryRun)
+                bytesReclaimed += bytes
+                removed.insert(entry.url)
+                try? await log.append(OperationLogEntry(
+                    timestamp: Date(),
+                    action: permanently ? .permanentDelete : .trash,
+                    target: entry.url.path,
+                    bytes: bytes,
+                    dryRun: dryRun
+                ))
+            } catch SafeFileError.doesNotExist {
+                vanished.insert(entry.url)
+            } catch {
+                tally.failures += 1
+                tally.noteFailure(RuleEngine.failureMessage(for: error, url: entry.url))
+                logger.error(
+                    "worktree trash failed for \(entry.url.path, privacy: .private): \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+
+        worktreesHandledThisRun = Array(removed)
+        if !dryRun {
+            let gone = removed.union(vanished)
+            worktreeEntries.removeAll { gone.contains($0.url) }
+            worktreeSelection.subtract(gone)
         }
         tally.items = removed.count
         tally.bytes = bytesReclaimed
@@ -724,6 +921,10 @@ final class CleanViewModel: ObservableObject {
         var bytesReclaimed: Int64 = 0
 
         for entry in targets {
+            if Self.isInside(entry.projectURL, anyOf: worktreesHandledThisRun) {
+                removed.insert(entry.projectURL)
+                continue
+            }
             let caches = [entry.dartToolURL, entry.buildURL].compactMap { $0 }
             var allOK = true
             var actedOnCache = false
