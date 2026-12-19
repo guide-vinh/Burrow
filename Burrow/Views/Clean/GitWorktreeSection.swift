@@ -76,7 +76,9 @@ struct GitWorktreeSection: View {
             placeholder(icon: nil, text: "Looking for git worktrees and Claude Code session files…")
         } else if vm.worktreeEntries.isEmpty {
             placeholder(icon: "arrow.triangle.branch",
-                        text: "No git worktrees or Claude Code session files found yet. Click Scan above to look for them.")
+                        text: vm.hasScannedWorktrees
+                            ? "No git worktrees or Claude Code session files found."
+                            : "No git worktrees or Claude Code session files found yet. Click Scan above to look for them.")
         } else {
             let sorted = vm.sortedWorktrees
             VStack(spacing: 0) {
@@ -98,7 +100,7 @@ struct GitWorktreeSection: View {
     }
 
     private var footnote: some View {
-        Text("Removing a worktree keeps its branch in the repository. Run `git worktree prune` there afterwards to drop the stale entry. Session files are each Claude Code session's scratchpad in /tmp; macOS also clears them when it restarts.")
+        Text("Removing a worktree keeps its branch in the repository. Once you've emptied the Trash, run `git worktree prune` there to drop the stale entry. Session files are each Claude Code session's scratchpad in /tmp; macOS also clears them when it restarts.")
             .font(.captionS)
             .foregroundStyle(Color.fgMuted)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -185,7 +187,7 @@ private struct GitWorktreeRow: View {
                     if entry.kind == .claudeSession {
                         meta(entry.sessionID == nil ? "project unknown" : entry.repoName)
                         dot
-                        meta(entry.isSessionRunning ? "session open" : "session ended", fixed: true)
+                        meta(entry.isSessionRunning ? "session open" : "no open session found", fixed: true)
                         if entry.nestedWorktrees > 0 {
                             dot
                             meta("\(entry.nestedWorktrees) \(entry.nestedWorktrees == 1 ? "worktree" : "worktrees") inside", fixed: true)

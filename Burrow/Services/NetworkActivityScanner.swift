@@ -182,8 +182,12 @@ struct NetworkActivityScanner {
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return "" }
+        // Never let a wedged tool keep the scan spinning forever.
+        let watchdog = DispatchWorkItem { [weak p] in p?.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: watchdog)
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
+        watchdog.cancel()
         return String(data: data, encoding: .utf8) ?? ""
     }
 }

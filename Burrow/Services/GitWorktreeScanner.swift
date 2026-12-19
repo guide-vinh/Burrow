@@ -88,12 +88,48 @@ actor GitWorktreeScanner {
     }
 
     /// A full clone (a `.git` directory) holds work nothing else has:
-    /// uncommitted or untracked files, or commits no remote holds. An
-    /// unreadable status counts as holding work.
+    /// uncommitted or untracked files, commits on any branch that no
+    /// remote holds, or a stash. An unreadable status counts as holding work.
     func cloneHoldsWork(_ repo: URL) -> Bool {
         let head = (try? String(contentsOf: repo.appendingPathComponent(".git/HEAD"), encoding: .utf8)) ?? ""
         let status = readStatus(of: repo, detached: Self.parseBranch(fromHEAD: head) == nil)
-        return status.changedFiles != 0 || status.unpushedCommits != 0 || status.orphanCommits != 0
+        if status.changedFiles != 0 || status.unpushedCommits != 0 || status.orphanCommits != 0 { return true }
+        guard let git = gitExecutable,
+              let out = run(git, repo, ["rev-list", "--count", "--branches", "--not", "--remotes"]),
+              Int(out.trimmingCharacters(in: .whitespacesAndNewlines)) == 0 else { return true }
+        // `stash list` exits 0 with no output when there is none.
+        guard let stash = run(git, repo, ["stash", "list"]) else { return true }
+        return !stash.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Of `entries` (as suggested by an earlier scan), the ones that no
+    /// longer look safe: new uncommitted edits or orphan commits, recent
+    /// activity, or a clone inside a session folder that now holds work.
+    /// Checked just before removal, since a scan can be hours old.
+    func changedSinceScan(_ entries: [GitWorktreeEntry], now: Date = Date()) -> Set<URL> {
+        var changed: Set<URL> = []
+        for entry in entries {
+            switch entry.kind {
+            case .worktree:
+                let head = (try? String(contentsOf: entry.url.appendingPathComponent(".git"), encoding: .utf8))
+                    .flatMap { Self.parseGitfile($0, worktree: entry.url) }
+                    .flatMap { try? String(contentsOf: $0.appendingPathComponent("HEAD"), encoding: .utf8) }
+                let detached = head.map { Self.parseBranch(fromHEAD: $0) == nil } ?? (entry.branch == nil)
+                let status = readStatus(of: entry.url, detached: detached)
+                let active = max(Self.newestChildMtime(entry.url), status.lastCommitDate ?? .distantPast)
+                if status.changedFiles != 0 || status.orphanCommits != 0
+                    || now.timeIntervalSince(active) < GitWorktreeEntry.recentWindow {
+                    changed.insert(entry.url)
+                }
+            case .claudeSession:
+                let active = ClaudeSessionScanner.newestMtime(under: entry.url, depth: 3)
+                if now.timeIntervalSince(active) < entry.activityWindow
+                    || findRepositories(roots: [entry.url], maxDepth: 4).contains(where: cloneHoldsWork) {
+                    changed.insert(entry.url)
+                }
+            }
+        }
+        return changed
     }
 
     /// `url` is `folder` itself or inside it.

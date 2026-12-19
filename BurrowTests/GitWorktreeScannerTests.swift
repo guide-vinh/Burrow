@@ -207,8 +207,51 @@ final class GitWorktreeScannerTests: XCTestCase {
         let unpushed = await scanner.cloneHoldsWork(clone)
         XCTAssertTrue(unpushed, "a commit no remote has")
 
+        // Back on a pushed main, but a local branch has a commit no remote has.
+        try sh(clone, "reset", "-q", "--hard", "origin/main")
+        let reset = await scanner.cloneHoldsWork(clone)
+        XCTAssertFalse(reset, "local commit dropped: nothing left that the remote lacks")
+        try sh(clone, "checkout", "-q", "-b", "side")
+        try write("z", to: clone.appendingPathComponent("c.txt"))
+        try sh(clone, "add", "c.txt")
+        try sh(clone, "commit", "-q", "-m", "side work")
+        try sh(clone, "checkout", "-q", "main")
+        let otherBranch = await scanner.cloneHoldsWork(clone)
+        XCTAssertTrue(otherBranch, "unpushed commit on a branch that isn't checked out")
+
+        try sh(clone, "branch", "-q", "-D", "side")
+        let clean2 = await scanner.cloneHoldsWork(clone)
+        XCTAssertFalse(clean2)
+        try write("x2", to: clone.appendingPathComponent("a.txt"))
+        try sh(clone, "stash", "-q")
+        let stashed = await scanner.cloneHoldsWork(clone)
+        XCTAssertTrue(stashed, "a stash")
+
         let noGit = await GitWorktreeScanner(gitExecutable: nil).cloneHoldsWork(origin)
         XCTAssertTrue(noGit, "unknown status counts as holding work")
+    }
+
+    func testChangedSinceScanCatchesNewEditsInASuggestedWorktree() async throws {
+        let repo = tmp.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        try sh(repo, "init", "-q", "-b", "main")
+        try write("x", to: repo.appendingPathComponent("a.txt"))
+        try sh(repo, "add", "a.txt")
+        try sh(repo, "commit", "-q", "-m", "init")
+        let wt = tmp.appendingPathComponent("wt")
+        try sh(repo, "worktree", "add", "-q", "-b", "feature", wt.path)
+        try backdate(wt)
+
+        let scanner = GitWorktreeScanner(gitExecutable: git)
+        let found = await scanner.scan(roots: [tmp])
+        let entry = try XCTUnwrap(found.first { $0.url.lastPathComponent == "wt" })
+        XCTAssertTrue(entry.isSuggested(), "\(entry.cautions())")
+        let before = await scanner.changedSinceScan([entry])
+        XCTAssertEqual(before, [])
+
+        try write("new work", to: wt.appendingPathComponent("b.txt"))
+        let after = await scanner.changedSinceScan([entry])
+        XCTAssertEqual(after, [entry.url])
     }
 
     // MARK: - Helpers

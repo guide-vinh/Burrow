@@ -703,6 +703,7 @@ final class CleanViewModelTests: XCTestCase {
         let safe = try worktree("safe", suggested: true)
         vm.setWorktreeEntries([safe])
         vm.worktreeSelection = [safe.url]
+        vm.worktreesChangedSinceScan = { _ in [] }   // the fixture isn't a git repo
 
         vm.dryRun = true
         await vm.applyAll()
@@ -758,6 +759,7 @@ final class CleanViewModelTests: XCTestCase {
         vm.setWorktreeEntries([busy, free])
         vm.worktreeSelection = [busy.url, free.url]
         vm.worktreesInUse = { _ in [busy.url] }
+        vm.worktreesChangedSinceScan = { _ in [] }
         vm.dryRun = true
 
         await vm.applyAll()
@@ -787,5 +789,27 @@ final class CleanViewModelTests: XCTestCase {
         XCTAssertTrue(a.isSuggested())
         a.isUsedByProcess = true
         XCTAssertEqual(a.cautions(), [.usedByProcess])
+    }
+
+    func testTrashLeavesASuggestedFolderThatChangedSinceTheScan() async throws {
+        let vm = CleanViewModel(log: freshLog())
+        let edited = try worktree("edited", suggested: true)
+        let other = try worktree("other", suggested: true)
+        let chosenRisky = try worktree("risky", suggested: false)
+        vm.setWorktreeEntries([edited, other, chosenRisky])
+        vm.worktreeSelection = [edited.url, other.url, chosenRisky.url]
+        vm.worktreesInUse = { _ in [] }
+        var asked: Set<URL> = []
+        vm.worktreesChangedSinceScan = { entries in
+            asked = Set(entries.map(\.url))
+            return [edited.url]
+        }
+        vm.dryRun = true
+
+        await vm.applyAll()
+
+        XCTAssertEqual(asked, [edited.url, other.url], "only folders ticked as suggested are re-judged")
+        XCTAssertEqual(vm.previewBanner?.items, 2, "other + the knowingly chosen risky one")
+        XCTAssertTrue(vm.lastError?.contains("since the scan") == true, vm.lastError ?? "nil")
     }
 }

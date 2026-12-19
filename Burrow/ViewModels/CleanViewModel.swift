@@ -42,6 +42,8 @@ final class CleanViewModel: ObservableObject {
     @Published private(set) var worktreeEntries: [GitWorktreeEntry] = []
     @Published var worktreeSelection: Set<URL> = []
     @Published private(set) var isScanningWorktrees: Bool = false
+    /// A worktree scan has finished at least once.
+    @Published private(set) var hasScannedWorktrees: Bool = false
     @Published var worktreeSort: WorktreeSort = .size
 
     // Docker section (IRREVERSIBLE — runs `docker … prune`, never trash)
@@ -732,6 +734,7 @@ final class CleanViewModel: ObservableObject {
 
         let entries = await GitWorktreeScanner().scanHomeDirectory()
         setWorktreeEntries(entries)
+        hasScannedWorktrees = true
         logger.info("worktree scan: \(entries.count, privacy: .public) worktrees")
     }
 
@@ -752,6 +755,13 @@ final class CleanViewModel: ObservableObject {
     /// a scan can be hours old. Injectable for tests.
     var worktreesInUse: ([GitWorktreeEntry]) async -> Set<URL>? = { entries in
         await Task.detached { ClaudeSessionScanner.foldersInUse(entries) }.value
+    }
+
+    /// Of the given entries (suggested by the scan), those that no longer
+    /// look safe now: new edits, recent activity, work in a clone inside.
+    /// Injectable for tests.
+    var worktreesChangedSinceScan: ([GitWorktreeEntry]) async -> Set<URL> = { entries in
+        await GitWorktreeScanner().changedSinceScan(entries)
     }
 
     private var selectedWorktreeURLs: [URL] {
@@ -798,6 +808,10 @@ final class CleanViewModel: ObservableObject {
         // Never pull a folder out from under a running program or an open
         // session; if that can't be checked, leave them all.
         let inUse = await worktreesInUse(targets)
+        // A folder ticked because the scan suggested it must still be safe:
+        // new edits since then keep it. Folders ticked although the scan
+        // flagged them were chosen knowingly and aren't re-judged.
+        let changed = await worktreesChangedSinceScan(targets.filter { $0.isSuggested() })
 
         for entry in targets {
             if inUse == nil || inUse?.contains(entry.url) == true {
@@ -805,6 +819,11 @@ final class CleanViewModel: ObservableObject {
                 tally.noteFailure(inUse == nil
                     ? "Couldn't check whether \(entry.name) is in use, so it was left alone."
                     : "\(entry.name) is in use by a running program or an open session, so it was left alone.")
+                continue
+            }
+            if changed.contains(entry.url) {
+                tally.failures += 1
+                tally.noteFailure("\(entry.name) has new work or activity since the scan, so it was left alone. Scan again to check it.")
                 continue
             }
             do {
