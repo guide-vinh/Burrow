@@ -50,4 +50,22 @@ final class CleanCatalogIntegrityTests: XCTestCase {
             XCTAssertFalse(roots.contains { path == $0 + "/*" }, path)
         }
     }
+
+    // Mole sync 2026-12: paths Mole stopped cleaning because they hold
+    // sign-in state or user data.
+    func testRulesLeaveSignInTokensAndCompletionsAlone() throws {
+        XCTAssertFalse(paths.contains { $0.hasPrefix("~/.aws/cli/cache") }, "AWS SSO / assumed-role credentials")
+        XCTAssertFalse(paths.contains("~/.kube/cache"), "kube credential plugins keep tokens beside the cache")
+        let tools = try XCTUnwrap(categories.first { $0.id == "developer.tool_caches" })
+        if paths.contains("~/.oh-my-zsh/cache") {
+            XCTAssertTrue(tools.exclude?.contains("~/.oh-my-zsh/cache/completions") == true,
+                          "completions/ is on fpath; removing it breaks Tab in open shells")
+        }
+    }
+
+    func testSpotifyIsOptInBecauseItCanHoldOfflineSongs() throws {
+        let spotify = try XCTUnwrap(categories.first { $0.id == "app.spotify" })
+        XCTAssertFalse(spotify.defaultEnabled)
+        XCTAssertEqual(spotify.risk, .high)
+    }
 }

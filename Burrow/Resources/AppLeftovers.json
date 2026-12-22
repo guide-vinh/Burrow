@@ -464,6 +464,13 @@
     }
   ],
 
+  "personalData": [
+    { "path": "~/Library/Application Support/Spotify/PersistentCache", "description": "Spotify songs downloaded for offline listening" },
+    { "path": "~/Library/Caches/com.spotify.client", "description": "Spotify cache; can hold offline songs" },
+    { "path": "~/Library/Caches/com.raycast.macos", "description": "Raycast clipboard history images" },
+    { "path": "~/Library/Caches/MullvadBrowser", "description": "Mullvad Browser profile (bookmarks, history, logins)" },
+    { "path": "~/Library/Caches/Buzz", "description": "Buzz downloaded Whisper models, plugins and settings" }
+  ],
   "vendorOverrides": {
     "_doc": "Vendor-specific extra paths matched by bundle ID prefix. Applied IN ADDITION TO generic patterns. Each vendor entry has its own risk/category since these are well-known shared locations.",
 
