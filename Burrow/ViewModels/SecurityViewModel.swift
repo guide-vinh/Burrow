@@ -8,24 +8,32 @@ private let logger = Logger(subsystem: "fun.burrow", category: "SecurityViewMode
 /// processes use the network right now (`NetworkActivityScanner`). Both
 /// are heuristic checks, not an antivirus. The only change it makes is
 /// moving a launchd plist to the Trash, through `SafeFileOps`.
+///
+/// Findings the user marks as normal are remembered (UserDefaults) and
+/// hidden from every filter but "Ignored" and "All". The key holds what
+/// was judged — the startup item's command, the program's path and
+/// signer — so if that changes, the finding comes back.
 @MainActor
 final class SecurityViewModel: ObservableObject {
 
     enum Filter: String, CaseIterable, Identifiable {
-        case attention, suspicious, all
+        case attention, suspicious, all, ignored
         var id: String { rawValue }
         var label: String {
             switch self {
             case .attention:  return "Needs a look"
             case .suspicious: return "Suspicious"
             case .all:        return "All"
+            case .ignored:    return "Ignored"
             }
         }
-        func includes(_ s: SecuritySeverity) -> Bool {
+        /// Whether a finding with severity `s`, ignored or not, is listed.
+        func includes(_ s: SecuritySeverity, ignored: Bool) -> Bool {
             switch self {
-            case .attention:  return s >= .review
-            case .suspicious: return s == .suspicious
+            case .attention:  return !ignored && s >= .review
+            case .suspicious: return !ignored && s == .suspicious
             case .all:        return true
+            case .ignored:    return ignored
             }
         }
     }
@@ -37,19 +45,26 @@ final class SecurityViewModel: ObservableObject {
     @Published var filter: Filter = .attention
     @Published var lastError: String?
     @Published var notice: String?
+    /// Keys of findings marked as normal (see `ignoreKey`).
+    @Published private(set) var ignoredKeys: Set<String>
 
     private let scanPersistence: @Sendable () -> [PersistenceItem]
     private let scanNetwork: @Sendable () -> [NetworkProcess]
     private let log: OperationLog
+    private let defaults: UserDefaults
+    static let ignoredDefaultsKey = "security.ignoredFindings"
 
     init(
         scanPersistence: @escaping @Sendable () -> [PersistenceItem] = { PersistenceScanner().scan() },
         scanNetwork: @escaping @Sendable () -> [NetworkProcess] = { NetworkActivityScanner().scan() },
-        log: OperationLog = .shared
+        log: OperationLog = .shared,
+        defaults: UserDefaults = .standard
     ) {
         self.scanPersistence = scanPersistence
         self.scanNetwork = scanNetwork
         self.log = log
+        self.defaults = defaults
+        self.ignoredKeys = Set(defaults.stringArray(forKey: Self.ignoredDefaultsKey) ?? [])
     }
 
     var hasResults: Bool { lastScan != nil }
@@ -57,18 +72,50 @@ final class SecurityViewModel: ObservableObject {
     // MARK: - Lists
 
     var filteredPersistence: [PersistenceItem] {
-        persistence.filter { filter.includes($0.severity) }
+        persistence.filter { filter.includes($0.severity, ignored: isIgnored($0)) }
             .sorted { ($0.severity, $1.title) > ($1.severity, $0.title) }
     }
 
     var filteredNetwork: [NetworkProcess] {
-        network.filter { filter.includes($0.severity) }
+        network.filter { filter.includes($0.severity, ignored: isIgnored($0)) }
             .sorted { ($0.severity, $0.bytesOut) > ($1.severity, $1.bytesOut) }
     }
 
     func count(for filter: Filter) -> Int {
-        persistence.filter { filter.includes($0.severity) }.count
-            + network.filter { filter.includes($0.severity) }.count
+        persistence.filter { filter.includes($0.severity, ignored: isIgnored($0)) }.count
+            + network.filter { filter.includes($0.severity, ignored: isIgnored($0)) }.count
+    }
+
+    // MARK: - Ignore ("this is normal")
+
+    /// What the user judged: the startup item as a whole (its id holds
+    /// the kind, file, label and command).
+    nonisolated static func ignoreKey(_ item: PersistenceItem) -> String {
+        "startup|\(item.id)"
+    }
+
+    /// What the user judged: the program file and who signed it, not the
+    /// pid (which changes every launch). No path → its name.
+    nonisolated static func ignoreKey(_ process: NetworkProcess) -> String {
+        let what = process.executableURL?.path ?? "name:\(process.name)"
+        return "network|\(what)|\(process.signer ?? "")"
+    }
+
+    func isIgnored(_ item: PersistenceItem) -> Bool { ignoredKeys.contains(Self.ignoreKey(item)) }
+    func isIgnored(_ process: NetworkProcess) -> Bool { ignoredKeys.contains(Self.ignoreKey(process)) }
+
+    func setIgnored(_ item: PersistenceItem, _ ignored: Bool) {
+        setIgnored(key: Self.ignoreKey(item), ignored, label: item.sourceURL?.path ?? item.title)
+    }
+
+    func setIgnored(_ process: NetworkProcess, _ ignored: Bool) {
+        setIgnored(key: Self.ignoreKey(process), ignored, label: process.executableURL?.path ?? process.name)
+    }
+
+    private func setIgnored(key: String, _ ignored: Bool, label: String) {
+        if ignored { ignoredKeys.insert(key) } else { ignoredKeys.remove(key) }
+        defaults.set(ignoredKeys.sorted(), forKey: Self.ignoredDefaultsKey)
+        logger.info("security finding \(ignored ? "ignored" : "shown again", privacy: .public): \(label, privacy: .private)")
     }
 
     var suspiciousCount: Int { count(for: .suspicious) }
