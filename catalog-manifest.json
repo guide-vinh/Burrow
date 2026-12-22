@@ -2,16 +2,16 @@
   "manifestVersion": 1,
   "catalogs": {
     "CleanRules": {
-      "catalogVersion": 1,
+      "catalogVersion": 2,
       "schemaVersion": 1,
       "url": "https://raw.githubusercontent.com/guide-vinh/Burrow/main/Burrow/Resources/CleanRules.json",
-      "sha256": "12b031f1392f876d502e5efd51754e8b79f5d5a6ce2d809da503f177bd6b54b7"
+      "sha256": "f06888a5bd22d71c7580b109634aecbce8253f1b40068baec073c32e6448e38d"
     },
     "AppLeftovers": {
-      "catalogVersion": 1,
+      "catalogVersion": 2,
       "schemaVersion": 2,
       "url": "https://raw.githubusercontent.com/guide-vinh/Burrow/main/Burrow/Resources/AppLeftovers.json",
-      "sha256": "a5943097e28a2bdb8d8285ecfc5c9cd9c42c680f6c3af794b62f3aefa0df2e25"
+      "sha256": "57065011ffb6dc5033582dee4cf3f54ffb694d52d427f999323bb8450146a379"
     }
   }
 }
