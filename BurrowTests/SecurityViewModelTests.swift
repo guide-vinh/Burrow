@@ -115,4 +115,92 @@ final class SecurityViewModelTests: XCTestCase {
         await vm.trash(line)
         XCTAssertTrue(FileManager.default.fileExists(atPath: rc.path), "a shell file is never trashed")
     }
+
+    // MARK: - Ignore ("this is normal")
+
+    private func makeDefaults() -> (UserDefaults, String) {
+        let name = "SecurityViewModelTests-\(UUID().uuidString)"
+        let d = UserDefaults(suiteName: name)!
+        addTeardownBlock { d.removePersistentDomain(forName: name) }
+        return (d, name)
+    }
+
+    private func vm(_ items: [PersistenceItem], _ procs: [NetworkProcess], _ d: UserDefaults) -> SecurityViewModel {
+        SecurityViewModel(scanPersistence: { items }, scanNetwork: { procs },
+                          log: OperationLog(logURL: base.appendingPathComponent("log.jsonl")), defaults: d)
+    }
+
+    private func program(_ pid: Int32, path: String?, signer: String?, _ signals: [SecuritySignal]) -> NetworkProcess {
+        NetworkProcess(pid: pid, name: "prog", executableURL: path.map { URL(fileURLWithPath: $0) },
+                       executableMissing: false, arguments: nil, signer: signer, connections: [], signals: signals)
+    }
+
+    func testIgnoringHidesFromFlaggedFiltersAndCountsAndUndoBringsItBack() async {
+        let (d, _) = makeDefaults()
+        let bad = item("bad", [.suspicious("s")])
+        let look = item("look", [.review("r")])
+        let net = program(7, path: "/opt/x/agent", signer: "ad-hoc signed", [.review("r")])
+        let vm = vm([bad, look], [net], d)
+        await vm.scan()
+        XCTAssertEqual(vm.suspiciousCount, 1)
+        XCTAssertEqual(vm.reviewCount, 2)
+
+        vm.setIgnored(bad, true)
+        vm.setIgnored(net, true)
+
+        XCTAssertTrue(vm.isIgnored(bad))
+        XCTAssertEqual(vm.suspiciousCount, 0)
+        XCTAssertEqual(vm.reviewCount, 1)
+        vm.filter = .attention
+        XCTAssertEqual(vm.filteredPersistence.map(\.title), ["look"])
+        XCTAssertTrue(vm.filteredNetwork.isEmpty)
+        vm.filter = .suspicious
+        XCTAssertTrue(vm.filteredPersistence.isEmpty)
+        vm.filter = .ignored
+        XCTAssertEqual(vm.filteredPersistence.map(\.title), ["bad"])
+        XCTAssertEqual(vm.filteredNetwork.map(\.pid), [7])
+        XCTAssertEqual(vm.count(for: .ignored), 2)
+        vm.filter = .all
+        XCTAssertEqual(vm.filteredPersistence.count, 2, "All still lists ignored items")
+
+        vm.setIgnored(bad, false)
+        XCTAssertFalse(vm.isIgnored(bad))
+        XCTAssertEqual(vm.suspiciousCount, 1)
+        XCTAssertEqual(vm.count(for: .ignored), 1)
+    }
+
+    func testIgnoredFindingsPersistAcrossLaunches() async {
+        let (d, _) = makeDefaults()
+        let bad = item("bad", [.suspicious("s")])
+        let net = program(7, path: "/opt/x/agent", signer: "ad-hoc signed", [.review("r")])
+        let first = vm([bad], [net], d)
+        first.setIgnored(bad, true)
+        first.setIgnored(net, true)
+
+        // Next launch: same store, new pid for the same program.
+        let relaunched = program(901, path: "/opt/x/agent", signer: "ad-hoc signed", [.review("r")])
+        let second = vm([bad], [relaunched], d)
+        await second.scan()
+        XCTAssertTrue(second.isIgnored(bad))
+        XCTAssertTrue(second.isIgnored(relaunched), "keyed by path and signer, not pid")
+        XCTAssertEqual(second.suspiciousCount, 0)
+        XCTAssertEqual(second.reviewCount, 0)
+    }
+
+    func testAChangeToWhatWasJudgedBringsTheFindingBack() async {
+        let (d, _) = makeDefaults()
+        let original = item("agent", [.review("r")])
+        let net = program(7, path: "/opt/x/agent", signer: "Some Dev (TEAM1)", [.review("r")])
+        let vm = vm([], [], d)
+        vm.setIgnored(original, true)
+        vm.setIgnored(net, true)
+
+        let newCommand = PersistenceItem(kind: .userLaunchAgent, sourceURL: nil, title: "agent", command: "/tmp/evil",
+                                         executableURL: nil, signer: nil, signals: [.suspicious("s")], schedule: [], modified: nil)
+        XCTAssertFalse(vm.isIgnored(newCommand), "changed command resurfaces")
+        let resigned = program(7, path: "/opt/x/agent", signer: "unsigned", [.suspicious("s")])
+        XCTAssertFalse(vm.isIgnored(resigned), "changed signer resurfaces")
+        let noPath = program(8, path: nil, signer: nil, [.info("i")])
+        XCTAssertEqual(SecurityViewModel.ignoreKey(noPath), "network|name:prog|")
+    }
 }

@@ -58,21 +58,30 @@ struct SecurityView: View {
                 VStack(alignment: .leading, spacing: Spacing.xl) {
                     section(
                         "Starts on its own",
-                        empty: "Nothing here matches this filter.",
+                        empty: vm.filter == .ignored ? "No startup item is marked as normal." : "Nothing here matches this filter.",
                         count: vm.filteredPersistence.count
                     ) {
                         ForEach(vm.filteredPersistence) { item in
-                            PersistenceRow(item: item, onReveal: vm.reveal, onTrash: { pendingTrash = item })
+                            PersistenceRow(
+                                item: item, isIgnored: vm.isIgnored(item),
+                                onReveal: vm.reveal, onTrash: { pendingTrash = item },
+                                onToggleIgnore: { vm.setIgnored(item, !vm.isIgnored(item)) }
+                            )
                             if item.id != vm.filteredPersistence.last?.id { Divider().background(Color.borderSubtle) }
                         }
                     }
                     section(
                         "Using the network now",
-                        empty: "No program matches this filter. Loopback traffic is left out.",
+                        empty: vm.filter == .ignored
+                            ? "No program is marked as normal."
+                            : "No program matches this filter. Loopback traffic is left out.",
                         count: vm.filteredNetwork.count
                     ) {
                         ForEach(vm.filteredNetwork) { process in
-                            NetworkRow(process: process, onReveal: vm.reveal)
+                            NetworkRow(
+                                process: process, isIgnored: vm.isIgnored(process), onReveal: vm.reveal,
+                                onToggleIgnore: { vm.setIgnored(process, !vm.isIgnored(process)) }
+                            )
                             if process.id != vm.filteredNetwork.last?.id { Divider().background(Color.borderSubtle) }
                         }
                     }
@@ -108,7 +117,9 @@ struct SecurityView: View {
     }
 
     private var summary: String {
-        let checked = "\(vm.persistence.count) startup items and \(vm.network.count) networked programs checked"
+        var checked = "\(vm.persistence.count) startup items and \(vm.network.count) networked programs checked"
+        let ignored = vm.count(for: .ignored)
+        if ignored > 0 { checked += " · \(ignored) marked as normal" }
         switch (vm.suspiciousCount, vm.reviewCount) {
         case (0, 0): return "Nothing flagged · \(checked)"
         case (0, let r): return "\(r) to review · \(checked)"
@@ -173,8 +184,10 @@ struct SecurityView: View {
 
 private struct PersistenceRow: View {
     let item: PersistenceItem
+    let isIgnored: Bool
     let onReveal: (URL) -> Void
     let onTrash: () -> Void
+    let onToggleIgnore: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: Spacing.md) {
@@ -189,8 +202,9 @@ private struct PersistenceRow: View {
                     Text(item.title)
                         .font(.bodyM).foregroundStyle(Color.fgPrimary)
                         .lineLimit(1).truncationMode(.middle)
-                    SeverityPill(severity: item.severity)
+                    SeverityPill(severity: item.severity, isIgnored: isIgnored)
                     Spacer(minLength: Spacing.sm)
+                    IgnoreButton(isIgnored: isIgnored, action: onToggleIgnore)
                     if let url = item.sourceURL {
                         IconButton(symbol: "info.circle", tip: "Show in Finder") { onReveal(url) }
                     }
@@ -208,7 +222,7 @@ private struct PersistenceRow: View {
                         .lineLimit(2).truncationMode(.middle)
                         .textSelection(.enabled)
                 }
-                SignalLines(signals: item.signals)
+                SignalLines(signals: item.signals, muted: isIgnored)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -237,7 +251,9 @@ private struct PersistenceRow: View {
 
 private struct NetworkRow: View {
     let process: NetworkProcess
+    let isIgnored: Bool
     let onReveal: (URL) -> Void
+    let onToggleIgnore: () -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: Spacing.md) {
@@ -252,7 +268,7 @@ private struct NetworkRow: View {
                     Text(process.name)
                         .font(.bodyM).foregroundStyle(Color.fgPrimary)
                         .lineLimit(1).truncationMode(.middle)
-                    SeverityPill(severity: process.severity)
+                    SeverityPill(severity: process.severity, isIgnored: isIgnored)
                     Spacer(minLength: Spacing.sm)
                     if process.bytesOut > 0 || process.bytesIn > 0 {
                         Text("↑ \(process.bytesOut.formatted(.byteCount(style: .file)))  ↓ \(process.bytesIn.formatted(.byteCount(style: .file)))")
@@ -260,6 +276,7 @@ private struct NetworkRow: View {
                             .fixedSize()
                             .tooltip("Sent and received on the open connections")
                     }
+                    IgnoreButton(isIgnored: isIgnored, action: onToggleIgnore)
                     if let url = process.executableURL, !process.executableMissing {
                         IconButton(symbol: "info.circle", tip: "Show in Finder") { onReveal(url) }
                     }
@@ -272,7 +289,7 @@ private struct NetworkRow: View {
                     .foregroundStyle(Color.fgSecondary)
                     .lineLimit(3)
                     .textSelection(.enabled)
-                SignalLines(signals: process.signals)
+                SignalLines(signals: process.signals, muted: isIgnored)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -301,13 +318,15 @@ private struct NetworkRow: View {
 
 private struct SignalLines: View {
     let signals: [SecuritySignal]
+    /// Marked as normal: the reasons stay readable but no longer alarm.
+    var muted = false
 
     var body: some View {
         let shown = signals.filter { $0.severity >= .info }.sorted { $0.severity > $1.severity }
         if !shown.isEmpty {
             Text(shown.map(\.text).joined(separator: " · "))
                 .font(.captionS)
-                .foregroundStyle(color(shown[0].severity))
+                .foregroundStyle(muted ? Color.fgMuted : color(shown[0].severity))
                 .lineLimit(3)
         }
     }
@@ -323,9 +342,30 @@ private struct SignalLines: View {
 
 private struct SeverityPill: View {
     let severity: SecuritySeverity
+    var isIgnored = false
 
     var body: some View {
-        if severity >= .review {
+        if isIgnored {
+            // Marked as normal: a muted pill, the original verdict kept as text.
+            HStack(spacing: Spacing.xs) {
+                Text("IGNORED")
+                    .font(.pill)
+                    .tracking(0.5)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, Spacing.sm)
+                    .padding(.vertical, 2)
+                    .background(Color.surfaceSecondary)
+                    .foregroundStyle(Color.fgMuted)
+                    .clipShape(Capsule())
+                if severity >= .review {
+                    Text("was \(severity.label.lowercased())")
+                        .font(.captionS)
+                        .foregroundStyle(Color.fgMuted)
+                        .fixedSize()
+                }
+            }
+        } else if severity >= .review {
             Text(severity.label)
                 .font(.pill)
                 .tracking(0.5)
@@ -337,6 +377,20 @@ private struct SeverityPill: View {
                 .foregroundStyle(severity == .suspicious ? Color.Risk.highFG : Color.Risk.medFG)
                 .clipShape(Capsule())
         }
+    }
+}
+
+/// Marks a finding as normal, or shows an ignored one again.
+private struct IgnoreButton: View {
+    let isIgnored: Bool
+    let action: () -> Void
+
+    var body: some View {
+        IconButton(
+            symbol: isIgnored ? "eye" : "eye.slash",
+            tip: isIgnored ? "Show it again" : "Mark as normal: hide it from the list",
+            action: action
+        )
     }
 }
 
