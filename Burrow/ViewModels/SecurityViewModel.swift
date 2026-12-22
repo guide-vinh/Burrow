@@ -45,14 +45,16 @@ final class SecurityViewModel: ObservableObject {
     @Published var filter: Filter = .attention
     @Published var lastError: String?
     @Published var notice: String?
-    /// Keys of findings marked as normal (see `ignoreKey`).
-    @Published private(set) var ignoredKeys: Set<String>
+    /// Findings marked as normal: `ignoreKey` → the warnings shown when the
+    /// user judged it. A finding stays hidden only while it has no warning
+    /// beyond those, so a new or worse flag brings it back.
+    @Published private(set) var ignored: [String: Set<String>]
 
     private let scanPersistence: @Sendable () -> [PersistenceItem]
     private let scanNetwork: @Sendable () -> [NetworkProcess]
     private let log: OperationLog
     private let defaults: UserDefaults
-    static let ignoredDefaultsKey = "security.ignoredFindings"
+    static let ignoredDefaultsKey = "security.ignoredFindings.v2"
 
     init(
         scanPersistence: @escaping @Sendable () -> [PersistenceItem] = { PersistenceScanner().scan() },
@@ -64,7 +66,8 @@ final class SecurityViewModel: ObservableObject {
         self.scanNetwork = scanNetwork
         self.log = log
         self.defaults = defaults
-        self.ignoredKeys = Set(defaults.stringArray(forKey: Self.ignoredDefaultsKey) ?? [])
+        let stored = defaults.dictionary(forKey: Self.ignoredDefaultsKey) as? [String: [String]] ?? [:]
+        self.ignored = stored.mapValues(Set.init)
     }
 
     var hasResults: Bool { lastScan != nil }
@@ -88,34 +91,59 @@ final class SecurityViewModel: ObservableObject {
 
     // MARK: - Ignore ("this is normal")
 
-    /// What the user judged: the startup item as a whole (its id holds
-    /// the kind, file, label and command).
+    /// What the user judged: the startup item's kind, file, command and
+    /// signer. Shell startup lines leave out their title, which holds the
+    /// line number and shifts whenever a line above is added or removed.
     nonisolated static func ignoreKey(_ item: PersistenceItem) -> String {
-        "startup|\(item.id)"
+        let title = item.kind == .shellStartup ? "" : item.title
+        return "startup|\(item.kind.rawValue)|\(item.sourceURL?.path ?? "")|\(title)|\(item.command)|\(item.signer ?? "")"
     }
 
     /// What the user judged: the program file and who signed it, not the
-    /// pid (which changes every launch). No path → its name.
+    /// pid (which changes every launch). For a script interpreter the
+    /// script matters, so its arguments are part of it. No path → its name.
     nonisolated static func ignoreKey(_ process: NetworkProcess) -> String {
-        let what = process.executableURL?.path ?? "name:\(process.name)"
-        return "network|\(what)|\(process.signer ?? "")"
+        guard let path = process.executableURL?.path else { return "network|name:\(process.name)|\(process.signer ?? "")" }
+        let script = SecurityHeuristics.isInterpreter(path) ? "|args:\(process.arguments ?? "")" : ""
+        return "network|\(path)|\(process.signer ?? "")\(script)"
     }
 
-    func isIgnored(_ item: PersistenceItem) -> Bool { ignoredKeys.contains(Self.ignoreKey(item)) }
-    func isIgnored(_ process: NetworkProcess) -> Bool { ignoredKeys.contains(Self.ignoreKey(process)) }
-
-    func setIgnored(_ item: PersistenceItem, _ ignored: Bool) {
-        setIgnored(key: Self.ignoreKey(item), ignored, label: item.sourceURL?.path ?? item.title)
+    private static func warnings(_ signals: [SecuritySignal]) -> Set<String> {
+        Set(signals.filter { $0.severity >= .review }.map { "\($0.severity.rawValue)|\($0.text)" })
     }
 
-    func setIgnored(_ process: NetworkProcess, _ ignored: Bool) {
-        setIgnored(key: Self.ignoreKey(process), ignored, label: process.executableURL?.path ?? process.name)
+    private func isIgnored(key: String, _ signals: [SecuritySignal]) -> Bool {
+        guard let judged = ignored[key] else { return false }
+        return Self.warnings(signals).isSubset(of: judged)
     }
 
-    private func setIgnored(key: String, _ ignored: Bool, label: String) {
-        if ignored { ignoredKeys.insert(key) } else { ignoredKeys.remove(key) }
-        defaults.set(ignoredKeys.sorted(), forKey: Self.ignoredDefaultsKey)
-        logger.info("security finding \(ignored ? "ignored" : "shown again", privacy: .public): \(label, privacy: .private)")
+    func isIgnored(_ item: PersistenceItem) -> Bool { isIgnored(key: Self.ignoreKey(item), item.signals) }
+    func isIgnored(_ process: NetworkProcess) -> Bool {
+        canIgnore(process) && isIgnored(key: Self.ignoreKey(process), process.signals)
+    }
+
+    /// An interpreter whose arguments can't be read (another user's or
+    /// root's) can't be told apart from any other script it runs.
+    nonisolated static func canIgnore(_ process: NetworkProcess) -> Bool {
+        guard let path = process.executableURL?.path, SecurityHeuristics.isInterpreter(path) else { return true }
+        return !(process.arguments ?? "").isEmpty
+    }
+    func canIgnore(_ process: NetworkProcess) -> Bool { Self.canIgnore(process) }
+
+    func setIgnored(_ item: PersistenceItem, _ on: Bool) {
+        setIgnored(key: Self.ignoreKey(item), on ? item.signals : nil, label: item.sourceURL?.path ?? item.title)
+    }
+
+    func setIgnored(_ process: NetworkProcess, _ on: Bool) {
+        guard canIgnore(process) || !on else { return }
+        setIgnored(key: Self.ignoreKey(process), on ? process.signals : nil, label: process.executableURL?.path ?? process.name)
+    }
+
+    /// `signals` nil → show it again.
+    private func setIgnored(key: String, _ signals: [SecuritySignal]?, label: String) {
+        ignored[key] = signals.map(Self.warnings)
+        defaults.set(ignored.mapValues { $0.sorted() }, forKey: Self.ignoredDefaultsKey)
+        logger.info("security finding \(signals != nil ? "ignored" : "shown again", privacy: .public): \(label, privacy: .private)")
     }
 
     var suspiciousCount: Int { count(for: .suspicious) }

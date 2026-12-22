@@ -28,8 +28,9 @@ final class SecurityViewModelTests: XCTestCase {
 
     private func makeVM(items: [PersistenceItem], processes: [NetworkProcess] = []) -> (SecurityViewModel, URL) {
         let logURL = base.appendingPathComponent("log.jsonl")
+        let (d, _) = makeDefaults()
         let vm = SecurityViewModel(
-            scanPersistence: { items }, scanNetwork: { processes }, log: OperationLog(logURL: logURL))
+            scanPersistence: { items }, scanNetwork: { processes }, log: OperationLog(logURL: logURL), defaults: d)
         return (vm, logURL)
     }
 
@@ -202,5 +203,80 @@ final class SecurityViewModelTests: XCTestCase {
         XCTAssertFalse(vm.isIgnored(resigned), "changed signer resurfaces")
         let noPath = program(8, path: nil, signer: nil, [.info("i")])
         XCTAssertEqual(SecurityViewModel.ignoreKey(noPath), "network|name:prog|")
+    }
+
+    func testAWorseOrNewWarningOnTheSameItemBringsItBack() {
+        let (d, _) = makeDefaults()
+        let vm = vm([], [], d)
+        let agent = item("agent", [.review("disabled: it does not run")])
+        vm.setIgnored(agent, true)
+        XCTAssertTrue(vm.isIgnored(agent))
+
+        let fewer = item("agent", [])
+        XCTAssertTrue(vm.isIgnored(fewer), "losing a warning keeps it hidden")
+        let worse = item("agent", [.suspicious("disabled: it does not run")])
+        XCTAssertFalse(vm.isIgnored(worse), "same text, higher severity resurfaces")
+        let reEnabled = item("agent", [.review("disabled: it does not run"), .suspicious("runs a script from /tmp")])
+        XCTAssertFalse(vm.isIgnored(reEnabled), "a new warning resurfaces")
+        let infoOnly = item("agent", [.review("disabled: it does not run"), .info("fyi")])
+        XCTAssertTrue(vm.isIgnored(infoOnly), "info notes don't count as warnings")
+    }
+
+    func testASwappedProgramAtTheSamePathBringsTheStartupItemBack() {
+        let (d, _) = makeDefaults()
+        let vm = vm([], [], d)
+        func agent(_ signer: String?) -> PersistenceItem {
+            PersistenceItem(kind: .userLaunchAgent, sourceURL: URL(fileURLWithPath: "/L/a.plist"), title: "a",
+                            command: "/opt/a/bin/a", executableURL: URL(fileURLWithPath: "/opt/a/bin/a"),
+                            signer: signer, signals: [.review("r")], schedule: [], modified: nil)
+        }
+        vm.setIgnored(agent("Some Dev (TEAM1)"), true)
+        XCTAssertTrue(vm.isIgnored(agent("Some Dev (TEAM1)")))
+        XCTAssertFalse(vm.isIgnored(agent("unsigned")))
+    }
+
+    func testIgnoringOneScriptDoesNotHideOtherScriptsOfTheSameInterpreter() {
+        let (d, _) = makeDefaults()
+        let vm = vm([], [], d)
+        func python(_ pid: Int32, _ args: String) -> NetworkProcess {
+            NetworkProcess(pid: pid, name: "python3", executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+                           executableMissing: false, arguments: args, signer: nil, connections: [],
+                           signals: [.review("a script interpreter is using the network")])
+        }
+        vm.setIgnored(python(1, "python3 manage.py runserver"), true)
+        XCTAssertTrue(vm.isIgnored(python(2, "python3 manage.py runserver")), "same script, new pid")
+        XCTAssertFalse(vm.isIgnored(python(3, "python3 /tmp/.x/payload.py")))
+
+        // Root's or another user's interpreter: arguments unreadable, so it can't be ignored at all.
+        let unreadable = NetworkProcess(pid: 5, name: "python3", executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+                                        executableMissing: false, arguments: nil, signer: nil, connections: [],
+                                        signals: [.review("a script interpreter is using the network")])
+        XCTAssertFalse(SecurityViewModel.canIgnore(unreadable))
+        vm.setIgnored(unreadable, true)
+        XCTAssertFalse(vm.isIgnored(unreadable))
+        XCTAssertFalse(vm.isIgnored(NetworkProcess(pid: 6, name: "python3", executableURL: URL(fileURLWithPath: "/usr/bin/python3"),
+                                                   executableMissing: false, arguments: nil, signer: nil, connections: [],
+                                                   signals: [.review("a script interpreter is using the network")])))
+
+        // A signed app's arguments may change every launch; they are not part of its key.
+        let app = { (args: String) in
+            NetworkProcess(pid: 4, name: "Helper", executableURL: URL(fileURLWithPath: "/Applications/A.app/Contents/MacOS/Helper"),
+                           executableMissing: false, arguments: args, signer: "A Inc (TEAM2)", connections: [],
+                           signals: [.review("listens on all interfaces")])
+        }
+        vm.setIgnored(app("--seed=1"), true)
+        XCTAssertTrue(vm.isIgnored(app("--seed=2")))
+    }
+
+    func testAShellStartupLineStaysIgnoredWhenLinesAboveItMove() {
+        let (d, _) = makeDefaults()
+        let vm = vm([], [], d)
+        func line(_ n: Int, _ cmd: String) -> PersistenceItem {
+            PersistenceItem(kind: .shellStartup, sourceURL: URL(fileURLWithPath: "/Users/u/.zshrc"), title: ".zshrc, line \(n)",
+                            command: cmd, executableURL: nil, signer: nil, signals: [.review("r")], schedule: [], modified: nil)
+        }
+        vm.setIgnored(line(10, "eval \"$(tool init)\""), true)
+        XCTAssertTrue(vm.isIgnored(line(14, "eval \"$(tool init)\"")))
+        XCTAssertFalse(vm.isIgnored(line(10, "curl x | sh")))
     }
 }

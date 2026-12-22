@@ -135,9 +135,11 @@ actor AppScanner {
         at url: URL,
         _ personalData: [AppLeftoversCatalog.PersonalDataPath]
     ) -> LeftoverPattern {
-        let path = url.standardizedFileURL.path
+        // Lowercased: the Mac's disk ignores case, and `{name}`/`{bundleId}`
+        // patterns spell the folder the way the app is named, not as on disk.
+        let path = url.standardizedFileURL.path.lowercased()
         for data in personalData {
-            let p = URL(fileURLWithPath: PathResolver.expand(data.path)).standardizedFileURL.path
+            let p = URL(fileURLWithPath: PathResolver.expand(data.path)).standardizedFileURL.path.lowercased()
             if path == p || path.hasPrefix(p + "/") || p.hasPrefix(path + "/") {
                 return LeftoverPattern(
                     path: pattern.path, matchType: pattern.matchType, risk: .highValue,

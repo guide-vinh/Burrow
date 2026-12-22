@@ -276,7 +276,9 @@ private struct NetworkRow: View {
                             .fixedSize()
                             .tooltip("Sent and received on the open connections")
                     }
-                    IgnoreButton(isIgnored: isIgnored, action: onToggleIgnore)
+                    if SecurityViewModel.canIgnore(process) {
+                        IgnoreButton(isIgnored: isIgnored, action: onToggleIgnore)
+                    }
                     if let url = process.executableURL, !process.executableMissing {
                         IconButton(symbol: "info.circle", tip: "Show in Finder") { onReveal(url) }
                     }
