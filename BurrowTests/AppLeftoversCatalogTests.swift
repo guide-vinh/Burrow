@@ -129,6 +129,7 @@ final class AppLeftoversCatalogTests: XCTestCase {
         XCTAssertEqual(risk("/Library/Caches"), .highValue, "a folder containing it")
         XCTAssertEqual(risk("/Library/Caches/com.raycast.macos2"), .safe, "a sibling with a longer name")
         XCTAssertEqual(risk("/Library/Caches/com.other.app"), .safe)
+        XCTAssertEqual(risk("/Library/Caches/COM.Raycast.MacOS"), .highValue, "the disk ignores case")
         XCTAssertEqual(
             AppScanner.protectingPersonalData(generic, at: URL(fileURLWithPath: home + "/Library/Caches/com.raycast.macos"), data).description,
             "Raycast clipboard history images")

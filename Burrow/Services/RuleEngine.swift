@@ -43,9 +43,13 @@ actor RuleEngine {
         var seenURLs = Set<URL>()
         var items: [ScanItem] = []
 
-        let excludeSet: Set<String> = Set(category.exclude?.map {
-            PathResolver.expand($0)
-        } ?? [])
+        // Both spellings of each exclude: as written, and with symlinks
+        // resolved (a dotfiles manager may link `~/.oh-my-zsh` elsewhere,
+        // and directory listings return the real path).
+        let excludeSet: Set<String> = Set((category.exclude ?? []).flatMap { raw -> [String] in
+            let path = PathResolver.expand(raw)
+            return [path, URL(fileURLWithPath: path).resolvingSymlinksInPath().path]
+        })
 
         for rule in category.rules {
             let ruleItems = await resolveRule(rule, excludeSet: excludeSet)
@@ -180,6 +184,12 @@ actor RuleEngine {
 
     /// Resolves a single rule to a list of ScanItems, applying mtime
     /// filtering and pre-validation against the SafeFileOps deny-list.
+    private static func isExcluded(_ url: URL, _ excludeSet: Set<String>) -> Bool {
+        guard !excludeSet.isEmpty else { return false }
+        return excludeSet.contains(PathResolver.expand(url.path))
+            || excludeSet.contains(url.resolvingSymlinksInPath().path)
+    }
+
     private func resolveRule(_ rule: CleanRule, excludeSet: Set<String>) async -> [ScanItem] {
         switch rule {
         case let .directoryContents(path, olderThanDays, includeHidden, _):
@@ -236,7 +246,7 @@ actor RuleEngine {
             }
 
             for child in children {
-                if excludeSet.contains(PathResolver.expand(child.path)) { continue }
+                if Self.isExcluded(child, excludeSet) { continue }
 
                 if let days = olderThanDays {
                     guard let mtime = mtimeFor(child) else {
@@ -267,7 +277,7 @@ actor RuleEngine {
         var items: [ScanItem] = []
 
         for url in resolved {
-            if excludeSet.contains(PathResolver.expand(url.path)) { continue }
+            if Self.isExcluded(url, excludeSet) { continue }
 
             if let days = olderThanDays {
                 guard let mtime = mtimeFor(url) else {

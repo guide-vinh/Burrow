@@ -116,6 +116,23 @@ final class RuleEngineTests: XCTestCase {
         )
     }
 
+    /// `~/.oh-my-zsh` linked elsewhere by a dotfiles manager: the exclude is
+    /// written through the link, the listing returns the real path.
+    func testScanHonorsExcludeWrittenThroughASymlink() async throws {
+        let real = fixture.appendingPathComponent("real", isDirectory: true)
+        let cache = real.appendingPathComponent("cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: cache.appendingPathComponent("completions"), withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 10).write(to: cache.appendingPathComponent("zcompdump"))
+        let link = fixture.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+
+        let category = directoryContentsCategory(path: link.appendingPathComponent("cache").path,
+                                                 exclude: [link.appendingPathComponent("cache/completions").path])
+        let engine = RuleEngine(catalog: CleanCatalog(schemaVersion: 1, categories: [category]), log: freshLog())
+        let names = await engine.scan(category).items.map(\.url.lastPathComponent)
+        XCTAssertEqual(names, ["zcompdump"])
+    }
+
     func testScanSkipsCommandRules() async throws {
         let category = CleanCategory(
             id: "test.command",
