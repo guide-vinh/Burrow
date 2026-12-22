@@ -92,4 +92,45 @@ final class AppLeftoversCatalogTests: XCTestCase {
         XCTAssertEqual(decoded.systemPaths.count, original.systemPaths.count)
         XCTAssertEqual(Set(decoded.vendorOverrides.keys), Set(original.vendorOverrides.keys))
     }
+
+    // MARK: - personalData
+
+    func testBundledCatalogListsPersonalData() throws {
+        let catalog = try loadBundledCatalog()
+        let paths = catalog.personalData.map(\.path)
+        for expected in ["~/Library/Caches/com.spotify.client", "~/Library/Caches/com.raycast.macos",
+                         "~/Library/Caches/MullvadBrowser", "~/Library/Caches/Buzz",
+                         "~/Library/Application Support/Spotify/PersistentCache"] {
+            XCTAssertTrue(paths.contains(expected), expected)
+        }
+    }
+
+    func testCatalogWithoutPersonalDataStillDecodes() throws {
+        let catalog = try loadBundledCatalog()
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(catalog)) as? [String: Any])
+        json.removeValue(forKey: "personalData")
+        let older = try JSONDecoder().decode(
+            AppLeftoversCatalog.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(older.personalData, [])
+    }
+
+    func testPersonalDataTurnsAMatchHighValue() {
+        let generic = LeftoverPattern(path: "~/Library/Caches/{bundleId}", risk: .safe, category: "cache",
+                                      description: "App cache")
+        let data = [AppLeftoversCatalog.PersonalDataPath(path: "~/Library/Caches/com.raycast.macos",
+                                                         description: "Raycast clipboard history images")]
+        let home = NSHomeDirectory()
+        func risk(_ path: String) -> LeftoverPattern.Risk {
+            AppScanner.protectingPersonalData(generic, at: URL(fileURLWithPath: home + path), data).risk
+        }
+        XCTAssertEqual(risk("/Library/Caches/com.raycast.macos"), .highValue, "the path itself")
+        XCTAssertEqual(risk("/Library/Caches/com.raycast.macos/clipboard"), .highValue, "inside it")
+        XCTAssertEqual(risk("/Library/Caches"), .highValue, "a folder containing it")
+        XCTAssertEqual(risk("/Library/Caches/com.raycast.macos2"), .safe, "a sibling with a longer name")
+        XCTAssertEqual(risk("/Library/Caches/com.other.app"), .safe)
+        XCTAssertEqual(
+            AppScanner.protectingPersonalData(generic, at: URL(fileURLWithPath: home + "/Library/Caches/com.raycast.macos"), data).description,
+            "Raycast clipboard history images")
+    }
 }

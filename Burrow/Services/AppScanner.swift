@@ -128,6 +128,27 @@ actor AppScanner {
     /// the catalog (userPaths + systemPaths + matching vendorOverrides)
     /// and returns one LeftoverMatch per resolved URL. Dedupes by URL.
     /// Returns [] if the bundleId matches catalog.ignoreApps.
+    /// `pattern` as found, or turned high value (unticked) when `url` is,
+    /// sits inside, or contains one of the catalog's personal-data paths.
+    static func protectingPersonalData(
+        _ pattern: LeftoverPattern,
+        at url: URL,
+        _ personalData: [AppLeftoversCatalog.PersonalDataPath]
+    ) -> LeftoverPattern {
+        let path = url.standardizedFileURL.path
+        for data in personalData {
+            let p = URL(fileURLWithPath: PathResolver.expand(data.path)).standardizedFileURL.path
+            if path == p || path.hasPrefix(p + "/") || p.hasPrefix(path + "/") {
+                return LeftoverPattern(
+                    path: pattern.path, matchType: pattern.matchType, risk: .highValue,
+                    category: pattern.category, needsPrivilege: pattern.needsPrivilege,
+                    description: data.description
+                )
+            }
+        }
+        return pattern
+    }
+
     func findLeftovers(for app: InstalledApp) async -> [LeftoverMatch] {
         let catalog: AppLeftoversCatalog
         do {
@@ -189,7 +210,7 @@ actor AppScanner {
                 let match = LeftoverMatch(
                     url: url,
                     bytes: bytes,
-                    pattern: entry.pattern,
+                    pattern: Self.protectingPersonalData(entry.pattern, at: url, catalog.personalData),
                     isShared: shared
                 )
                 matches.append(match)

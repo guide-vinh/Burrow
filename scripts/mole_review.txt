@@ -143,3 +143,5 @@ defer	~/Library/Containers/com.wuziqi.SenPlayer/Data/tmp/videoCache	Niche app, n
 defer	~/Library/Containers/is.follow/Data/Library/Application Support/Folo/Cache/Cache_Data	Niche app, not reviewed yet
 defer	~/Movies/CacheClip	Pro app; its cache may be expensive to rebuild
 defer	~/VirtualBox VMs/.cache	Niche app, not reviewed yet
+reject	~/.aws/cli/cache	Holds temporary credentials of assumed roles and SSO sessions; removing it signs the user out
+reject	~/.kube/cache	Credential plugins keep tokens there; only discovery/ and http/ are cleaned

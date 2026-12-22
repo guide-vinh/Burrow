@@ -17,6 +17,16 @@ struct AppLeftoversCatalog: Codable, Hashable {
     let ignoreApps: IgnoreApps
     let homebrewDetection: HomebrewDetection
     let macAppStoreDetection: MacAppStoreDetection
+    /// Paths that hold the user's own data even though they look like a
+    /// cache (Spotify offline songs, Raycast clipboard images, a browser
+    /// profile kept under Caches). A leftover at, inside or containing one
+    /// is shown as high value and left unticked. Optional in the JSON.
+    let personalData: [PersonalDataPath]
+
+    struct PersonalDataPath: Codable, Hashable {
+        let path: String
+        let description: String
+    }
 
     // MARK: - Nested config blocks
 
@@ -41,7 +51,7 @@ struct AppLeftoversCatalog: Codable, Hashable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, catalogVersion, lastUpdated, userPaths, systemPaths,
-             vendorOverrides, ignoreApps, homebrewDetection, macAppStoreDetection
+             vendorOverrides, ignoreApps, homebrewDetection, macAppStoreDetection, personalData
     }
 
     init(from decoder: Decoder) throws {
@@ -54,6 +64,7 @@ struct AppLeftoversCatalog: Codable, Hashable {
         self.ignoreApps = try c.decode(IgnoreApps.self, forKey: .ignoreApps)
         self.homebrewDetection = try c.decode(HomebrewDetection.self, forKey: .homebrewDetection)
         self.macAppStoreDetection = try c.decode(MacAppStoreDetection.self, forKey: .macAppStoreDetection)
+        self.personalData = try c.decodeIfPresent([PersonalDataPath].self, forKey: .personalData) ?? []
 
         // vendorOverrides: dynamic-keyed dict that includes a `_doc`
         // string sibling. Skip any underscore-prefixed key, then
@@ -79,6 +90,7 @@ struct AppLeftoversCatalog: Codable, Hashable {
         try c.encode(ignoreApps, forKey: .ignoreApps)
         try c.encode(homebrewDetection, forKey: .homebrewDetection)
         try c.encode(macAppStoreDetection, forKey: .macAppStoreDetection)
+        if !personalData.isEmpty { try c.encode(personalData, forKey: .personalData) }
 
         var nested = c.nestedContainer(keyedBy: DynamicKey.self, forKey: .vendorOverrides)
         for (key, value) in vendorOverrides {

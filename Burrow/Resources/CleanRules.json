@@ -428,11 +428,11 @@
     {
       "id": "app.spotify",
       "title": "Spotify",
-      "summary": "Streaming cache and download cache",
+      "summary": "Can hold songs downloaded for offline listening; they download again only when online",
       "group": "app",
       "icon": "music",
-      "risk": "low",
-      "defaultEnabled": true,
+      "risk": "high",
+      "defaultEnabled": false,
       "requiresAppQuit": "com.spotify.client",
       "rules": [
         { "kind": "directoryContents", "path": "~/Library/Caches/com.spotify.client" },
@@ -642,13 +642,14 @@
     {
       "id": "developer.typescript_cache",
       "title": "TypeScript cache",
-      "summary": "TypeScript incremental build cache",
+      "summary": "Shared typings cache; quit VS Code, Cursor or Zed first",
       "group": "developer",
       "icon": "hammer",
       "risk": "low",
-      "defaultEnabled": true,
+      "defaultEnabled": false,
       "rules": [
-        { "kind": "directoryContents", "path": "~/.cache/typescript" }
+        { "kind": "directoryContents", "path": "~/.cache/typescript" },
+        { "kind": "directoryContents", "path": "~/Library/Caches/typescript" }
       ]
     },
     {
@@ -699,6 +700,33 @@
       "defaultEnabled": true,
       "rules": [
         { "kind": "directoryContents", "path": "~/.cache/uv" }
+      ]
+    },
+    {
+      "id": "developer.pdm_cache",
+      "title": "PDM cache",
+      "summary": "PDM download and wheel caches (installed packages stay)",
+      "group": "developer",
+      "icon": "package",
+      "risk": "low",
+      "defaultEnabled": true,
+      "rules": [
+        { "kind": "directoryContents", "path": "~/Library/Caches/pdm/hashes" },
+        { "kind": "directoryContents", "path": "~/Library/Caches/pdm/http" },
+        { "kind": "directoryContents", "path": "~/Library/Caches/pdm/wheels" },
+        { "kind": "directoryContents", "path": "~/Library/Caches/pdm/metadata" }
+      ]
+    },
+    {
+      "id": "developer.sonar_cache",
+      "title": "SonarScanner cache",
+      "summary": "Downloaded scanner plugins and runtimes (your truststore in ~/.sonar/ssl stays)",
+      "group": "developer",
+      "icon": "hammer",
+      "risk": "low",
+      "defaultEnabled": true,
+      "rules": [
+        { "kind": "directoryContents", "path": "~/.sonar/cache" }
       ]
     },
     {
@@ -906,7 +934,8 @@
       "risk": "low",
       "defaultEnabled": true,
       "rules": [
-        { "kind": "directoryContents", "path": "~/.kube/cache" }
+        { "kind": "directoryContents", "path": "~/.kube/cache/discovery" },
+        { "kind": "directoryContents", "path": "~/.kube/cache/http" }
       ]
     },
     {
@@ -924,13 +953,12 @@
     {
       "id": "developer.cloud_cli_caches",
       "title": "Cloud CLI caches & logs",
-      "summary": "AWS, gcloud and Azure CLI caches and logs",
+      "summary": "gcloud and Azure CLI logs (AWS CLI cache holds sign-in tokens and is left alone)",
       "group": "developer",
       "icon": "network",
       "risk": "low",
       "defaultEnabled": true,
       "rules": [
-        { "kind": "directoryContents", "path": "~/.aws/cli/cache" },
         { "kind": "directoryContents", "path": "~/.config/gcloud/logs" },
         { "kind": "directoryContents", "path": "~/.azure/logs" }
       ]
@@ -1066,14 +1094,20 @@
     {
       "id": "app.figma",
       "title": "Figma",
-      "summary": "Figma desktop cache",
+      "summary": "Figma desktop web, code and GPU caches",
       "group": "app",
       "icon": "photo",
       "risk": "low",
       "defaultEnabled": true,
       "requiresAppQuit": "com.figma.Desktop",
       "rules": [
-        { "kind": "directoryContents", "path": "~/Library/Caches/com.figma.Desktop" }
+        { "kind": "directoryContents", "path": "~/Library/Caches/com.figma.Desktop" },
+        { "kind": "directoryContents", "path": "~/Library/Caches/com.figma.agent" },
+        { "kind": "glob", "path": "~/Library/Application Support/Figma/DesktopProfile/*/Cache" },
+        { "kind": "glob", "path": "~/Library/Application Support/Figma/DesktopProfile/*/Code Cache" },
+        { "kind": "glob", "path": "~/Library/Application Support/Figma/DesktopProfile/*/GPUCache" },
+        { "kind": "glob", "path": "~/Library/Application Support/Figma/DesktopProfile/*/DawnGraphiteCache" },
+        { "kind": "glob", "path": "~/Library/Application Support/Figma/DesktopProfile/*/DawnWebGPUCache" }
       ]
     },
     {
@@ -1179,6 +1213,7 @@
       "icon": "globe",
       "risk": "low",
       "defaultEnabled": true,
+      "requiresAppQuit": "org.chromium.Chromium",
       "rules": [
         { "kind": "directoryContents", "path": "~/Library/Caches/Chromium" }
       ]
@@ -1332,6 +1367,7 @@
       "icon": "hammer",
       "risk": "low",
       "defaultEnabled": true,
+      "exclude": ["~/.oh-my-zsh/cache/completions"],
       "rules": [
         { "kind": "directoryContents", "path": "~/.cache/curl" },
         { "kind": "directoryContents", "path": "~/.cache/gitlab-runner" },
